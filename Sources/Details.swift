@@ -9,6 +9,10 @@ struct SessionDetails: Equatable {
     var lastReply: Date?
     var project = ""
     var branch = ""
+    var customTitle = ""      // the chat's name, set by you or by the Claude app
+    var aiTitle = ""          // the name Claude Code picked for the chat
+
+    var title: String { customTitle.isEmpty ? aiTitle : customTitle }
 
     var modelName: String { Self.prettyModel(model) }
 
@@ -73,6 +77,10 @@ final class TranscriptReader {
         if (obj["isSidechain"] as? Bool) == true { return }   // subagent traffic: not the main context
         if obj["subtype"] as? String == "compact_boundary" { c.details.contextTokens = 0 }   // unknown until the next reply
         switch obj["type"] as? String {
+        case "custom-title":
+            c.details.customTitle = obj["customTitle"] as? String ?? c.details.customTitle
+        case "ai-title":
+            c.details.aiTitle = obj["aiTitle"] as? String ?? c.details.aiTitle
         case "assistant":
             c.interruptedAt = nil
         case "user" where (obj["isMeta"] as? Bool) != true:
@@ -175,6 +183,7 @@ enum DetailsRenderer {
             x += min(room, ceil(max(width(label, labelFont), vx - x + width(value, valueFont))))
         }
 
+        if !d.title.isEmpty { chip("CHAT", d.title, maxWidth: 120) }
         if !d.model.isEmpty { chip(d.effort.isEmpty ? "MODEL" : "MODEL · \(d.effort.uppercased())", d.modelName, maxWidth: 110) }
         if d.contextTokens > 0 {
             if let limit = l?.contextLimit {
@@ -192,7 +201,7 @@ enum DetailsRenderer {
         }
         if let used = l?.fiveHour, let reset = l?.fiveReset { limit("5 HOURS", used, reset, joined: false) }
         if let used = l?.week, let reset = l?.weekReset { limit("WEEK", used, reset, joined: l?.fiveHour != nil) }
-        if !d.project.isEmpty { chip("PROJECT", d.project + (d.branch.isEmpty ? "" : " (\(d.branch))")) }
+        if !d.project.isEmpty { chip("PROJECT", d.project + (d.branch.isEmpty ? "" : " (\(d.branch))"), maxWidth: 130) }
     }
 
     private static func width(_ s: String, _ f: NSFont) -> CGFloat {
