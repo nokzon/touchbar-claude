@@ -369,15 +369,22 @@ private func viewTop(_ sc: Scene) -> CGFloat {
 
 enum Renderer {
     /// Draws the scene into `bounds` of a flipped view.
-    static func draw(_ c: CGContext, bounds: CGRect, scene: Scene, compact: Bool) {
+    /// Where the full bar's text (or the session chips) starts, right of the mascot's stage.
+    static func textX(_ bounds: CGRect) -> CGFloat {
+        let s0 = bounds.height / G.viewUnits
+        return bounds.minX + 8 + 22 * s0 + 206 * s0 + 10
+    }
+
+    /// `text: false` draws only the mascot, leaving the rest of the full bar to the session chips.
+    static func draw(_ c: CGContext, bounds: CGRect, scene: Scene, compact: Bool, text: Bool = true) {
         let s0 = bounds.height / G.viewUnits
         let top = viewTop(scene)
         let s = bounds.height / (G.ground + 3 - top)
         let keepCentre = G.body.midX * (s0 - s)     // zooming keeps the mascot centred where it was
         let x0: CGFloat = (compact ? bounds.minX + 2 + 10 * s0 : bounds.minX + 8 + 22 * s0) + keepCentre
 
-        if !compact {
-            drawText(scene, x: bounds.minX + 8 + 22 * s0 + 206 * s0 + 10, maxX: bounds.maxX - 6, bounds: bounds)
+        if !compact && text {
+            drawText(scene, x: textX(bounds), maxX: bounds.maxX - 6, bounds: bounds)
         }
 
         c.saveGState()

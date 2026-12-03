@@ -83,6 +83,7 @@ final class StatusModel {
     }
 
     private static func readSessions() -> [Session] {
+        if let demo = Demo.sessions() { return demo }
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(atPath: dir.path) else { return [] }
         let now = Date().timeIntervalSince1970
@@ -93,7 +94,8 @@ final class StatusModel {
             let parts = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ", maxSplits: 4).map(String.init)
             guard parts.count >= 4, let since = Double(parts[1]), let ws = Double(parts[2]), let up = Double(parts[3]) else { continue }
             if now - up > 12 * 3600 { try? fm.removeItem(at: url); continue }   // abandoned session
-            out.append(Session(id: f, state: parts[0], since: since, workStart: ws, updated: up, tool: parts.count > 4 ? parts[4] : ""))
+            let session = Session(id: f, state: parts[0], since: since, workStart: ws, updated: up, tool: parts.count > 4 ? parts[4] : "")
+            if !SessionMeta.isSpare(session) { out.append(session) }
         }
         return out
     }
@@ -132,9 +134,11 @@ final class StatusModel {
         return (group.isEmpty ? sessions : group).max { $0.updated < $1.updated }
     }
 
-    func detailInfo() -> (SessionDetails?, Limits?) {
+    /// Details for `sessionId` (a chip you held), else for the focus session.
+    func detailInfo(for sessionId: String? = nil) -> (SessionDetails?, Limits?) {
         let now = CACurrentMediaTime()
-        let sid = focusSession?.id
+        let sid = sessionId ?? focusSession?.id
+        if let sid, let demo = Demo.details(sid) { return demo }
         if let c = detailCache, now - c.at < 1, c.sid == sid { return (c.details, c.limits) }
         var d: SessionDetails?
         if let sid {
@@ -156,20 +160,30 @@ final class StatusModel {
     // MARK: Jump to the session (tap)
 
     /// Brings the app running the focus session to the front (Terminal, iTerm, VS Code, Claude...).
-    func activateFocusApp() {
+    func activateFocusApp() { activate(sessionId: focusSession?.id) }
+
+    /// Brings the session to the front: its own Terminal tab when one shows it (a session run in the
+    /// tab, or a background session shown by `claude agents`), else the app running it.
+    func activate(sessionId sid: String?) {
         var target: NSRunningApplication?
-        if let sid = focusSession?.id {
-            let meta = Self.dir.deletingLastPathComponent().appendingPathComponent("meta/\(sid)")
-            let lines = (try? String(contentsOf: meta, encoding: .utf8))?
-                .components(separatedBy: "\n") ?? []
+        var tty: String?
+        if let sid {
+            let lines = SessionMeta.lines(sid)
             // Walk up from the first ancestor still alive to the GUI app that owns it.
             let pids = (lines.count > 3 ? lines[3] : "").split(separator: " ").compactMap { pid_t($0) }
             if let live = pids.first(where: { kill($0, 0) == 0 }) { target = Self.guiApp(above: live) }
+            tty = TerminalTabs.tty(pids: pids)
             if target == nil, lines.count > 2, !lines[2].isEmpty {
                 target = NSRunningApplication.runningApplications(withBundleIdentifier: lines[2]).first
             }
-        }
-        if target == nil {   // no session info: fall back to the Claude desktop app if it's open
+            // No app above it (a background session run by Claude Code's daemon) or Terminal:
+            // look for the session's tab in Terminal.
+            let terminal = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Terminal").first
+            if let terminal, target == nil || target == terminal {
+                if TerminalTabs.select(tty: tty, title: SessionTitles.title(sessionId: sid)) { return }
+                if target == nil { target = terminal }   // no tab shows it: Terminal is still the best guess
+            }
+        } else {   // no session info: fall back to the Claude desktop app if it's open
             target = NSRunningApplication.runningApplications(withBundleIdentifier: "com.anthropic.claudefordesktop").first
         }
         target?.activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
@@ -270,18 +284,47 @@ final class MascotView: NSView {
     let compact: Bool
     var onTap: (() -> Void)?
     var onLongPress: (() -> Void)?
+    /// Full bar only: a tap or hold on one session's chip.
+    var onTapSession: ((String) -> Void)?
+    var onLongPressSession: ((String) -> Void)?
     private var swallowTap = false
+    /// Where each chip was last drawn, for tapping.
+    private var chipHits: [(CGRect, String)] = []
+    /// The chip under your finger, lit from touch-down until just after its tab is up, so a tap
+    /// shows it landed. `pressedUntil` is when the light finishes fading (infinite while held).
+    private var pressedChip: String?
+    private var pressedUntil: Double = 0
+    private static let pressFade: Double = 0.25
+    /// 0...1: how lit the pressed chip is now.
+    private var pressLevel: Double {
+        guard pressedChip != nil else { return 0 }
+        return max(0, min(1, (pressedUntil - CACurrentMediaTime()) / Self.pressFade))
+    }
     /// Full bar only: show model / context / usage instead of the status text.
     var detailsUntil: Double = 0
+    /// The session the details are about (a held chip); nil = the focus session.
+    var detailsSession: String?
+    /// Menu bar → "Show a chip per session" (on unless turned off).
+    static var sessionChips: Bool {
+        get { UserDefaults.standard.object(forKey: "sessionChips") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "sessionChips") }
+    }
+    /// How long the details stay up before the bar goes back to the chips or status.
+    static let detailsSeconds: Double = 15
     var showingDetails: Bool { !compact && CACurrentMediaTime() < detailsUntil }
-    func toggleDetails() { detailsUntil = showingDetails ? 0 : CACurrentMediaTime() + 15 }
+    func toggleDetails(session: String? = nil) {
+        let same = showingDetails && detailsSession == session
+        detailsSession = session
+        detailsUntil = same ? 0 : CACurrentMediaTime() + Self.detailsSeconds
+    }
 
     init(model: StatusModel, compact: Bool) {
         self.model = model
         self.compact = compact
         super.init(frame: NSRect(x: 0, y: 0, width: compact ? 46 : MascotView.fullWidth, height: 30))
         wantsLayer = true
-        let tap = NSClickGestureRecognizer(target: self, action: #selector(tapped))
+        allowedTouchTypes = .direct   // touch-down, to light the chip before the tap is recognised
+        let tap = NSClickGestureRecognizer(target: self, action: #selector(tapped(_:)))
         tap.allowedTouchTypes = .direct
         addGestureRecognizer(tap)
         let hold = NSPressGestureRecognizer(target: self, action: #selector(held(_:)))
@@ -295,25 +338,73 @@ final class MascotView: NSView {
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize { NSSize(width: compact ? 46 : Self.fullWidth, height: 30) }
 
-    @objc private func tapped() {
+    private func chip(at g: NSGestureRecognizer) -> String? { chip(at: g.location(in: self)) }
+
+    private func chip(at p: NSPoint) -> String? {
+        chipHits.first(where: { $0.0.insetBy(dx: -3, dy: -3).contains(p) })?.1
+    }
+
+    /// Lights `sid` now, drawn and sent to the Touch Bar before anything else runs.
+    private func press(_ sid: String?, until: Double) {
+        pressedChip = sid
+        pressedUntil = until
+        display()
+        CATransaction.flush()
+    }
+
+    override func touchesBegan(with event: NSEvent) {
+        super.touchesBegan(with: event)
+        guard !showingDetails, let t = event.touches(matching: .began, in: self).first,
+              let sid = chip(at: t.location(in: self)) else { return }
+        press(sid, until: .infinity)
+    }
+
+    override func touchesEnded(with event: NSEvent) { super.touchesEnded(with: event); releasePress() }
+    override func touchesCancelled(with event: NSEvent) { super.touchesCancelled(with: event); releasePress() }
+    /// Finger up. A tap is recognised just after this (~0.15 s later), so stay fully lit for a
+    /// moment before fading: fading at once and relighting on the tap looked like a double flash.
+    /// If no tap comes (a hold, or a slide off), the light then fades.
+    private func releasePress() {
+        if pressedUntil == .infinity { pressedUntil = CACurrentMediaTime() + 0.35 + Self.pressFade }
+    }
+
+    @objc private func tapped(_ g: NSClickGestureRecognizer) {
         if swallowTap { swallowTap = false; return }   // the finger-up that ended a long press
-        onTap?()
+        if showingDetails, let sid = detailsSession { onTapSession?(sid); return }
+        guard let sid = chip(at: g) else { onTap?(); return }
+        // Keep the chip lit while its tab comes up (that blocks this thread), then fade it.
+        press(sid, until: .infinity)
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.onTapSession?(sid)
+            self.pressedUntil = CACurrentMediaTime() + 0.15 + Self.pressFade
+        }
     }
 
     @objc private func held(_ g: NSPressGestureRecognizer) {
         guard g.state == .began else { return }
         swallowTap = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.swallowTap = false }
-        onLongPress?()
+        if showingDetails { detailsUntil = 0; return }   // holding again closes the details
+        if let sid = chip(at: g) { onLongPressSession?(sid) } else { onLongPress?() }
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
         if showingDetails {
+            chipHits = []
             Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46, height: bounds.height), scene: model.scene(), compact: true)
-            let (d, l) = model.detailInfo()
+            let (d, l) = model.detailInfo(for: detailsSession)
             DetailsRenderer.draw(c, bounds: bounds, details: d, limits: l)
+        } else if !compact, MascotView.sessionChips, case let chips = model.chips(), chips.count >= 2 {
+            // Two or more sessions: one chip per session instead of the status text.
+            Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: false, text: false)
+            // The Control Strip can cover the bar's right end, so stop where the view is still visible.
+            let maxX = min(bounds.maxX, visibleRect.isEmpty ? bounds.maxX : visibleRect.maxX) - 4
+            chipHits = ChipsRenderer.draw(c, from: Renderer.textX(bounds), to: maxX, bounds: bounds, chips: chips,
+                                          pressed: pressedChip, pressLevel: pressLevel)
         } else {
+            chipHits = []
             Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: compact)
         }
     }
@@ -388,10 +479,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         trayView.onTap = { [weak self] in self?.showBar() }
         trayView.onLongPress = { [weak self] in
             self?.showBar()
-            self?.fullView.detailsUntil = CACurrentMediaTime() + 15
+            self?.fullView.detailsSession = nil
+            self?.fullView.detailsUntil = CACurrentMediaTime() + MascotView.detailsSeconds
         }
         fullView.onTap = { [weak self] in self?.model.activateFocusApp() }
         fullView.onLongPress = { [weak self] in self?.fullView.toggleDetails() }
+        // A session's chip: tap jumps to its Terminal tab, hold shows its details.
+        fullView.onTapSession = { [weak self] sid in self?.model.activate(sessionId: sid) }
+        fullView.onLongPressSession = { [weak self] sid in self?.fullView.toggleDetails(session: sid) }
 
         bar = NSTouchBar()
         bar.delegate = self
@@ -411,6 +506,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         }
         model.tick()
         showBar()
+        if let held = Demo.heldSession {   // README screenshot: details of a held chip, kept up
+            fullView.detailsSession = held
+            fullView.detailsUntil = .greatestFiniteMagnitude
+        }
 
         timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.frame() }
         RunLoop.main.add(timer!, forMode: .common)
@@ -458,6 +557,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         let auto = menu.addItem(withTitle: "Pop up when status changes", action: #selector(toggleAuto(_:)), keyEquivalent: "")
         auto.target = self
         auto.state = autoShow ? .on : .off
+        let chipsItem = menu.addItem(withTitle: "Show a chip per session", action: #selector(toggleChips(_:)), keyEquivalent: "")
+        chipsItem.target = self
+        chipsItem.state = MascotView.sessionChips ? .on : .off
         menu.addItem(.separator())
         let previewMenu = NSMenu()
         for (title, m) in [("Idle", Mood.idle), ("Building", .working), ("Needs you", .waiting), ("Done + flag", .done)] {
@@ -475,6 +577,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     func menuWillOpen(_ menu: NSMenu) {
         let s = model.scene()
         statusLine.title = "\(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))) — \(s.subtitle)"
+    }
+
+    @objc private func toggleChips(_ sender: NSMenuItem) {
+        MascotView.sessionChips.toggle()
+        sender.state = MascotView.sessionChips ? .on : .off
     }
 
     @objc private func toggleAuto(_ sender: NSMenuItem) {
@@ -499,6 +606,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 }
 
 // `TouchbarClaude --version` style CLI flags are not needed; just run the app.
+// `TouchbarClaude --check-terminal-permission`: prints whether this app may control Terminal
+// (needed to jump to a session's tab), without asking. `./install.sh --check` runs it through
+// `open`, so macOS checks this app and not the terminal you typed it in.
+if CommandLine.arguments.contains("--check-terminal-permission") {
+    print(TerminalTabs.permissionStatus())
+    exit(0)
+}
+
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
