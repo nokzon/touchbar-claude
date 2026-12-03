@@ -22,6 +22,8 @@ A little Claude guy on your MacBook Touch Bar that shows what Claude Code is doi
 
 #### Needs you
 
+Shown while Claude asks for permission, asks you a question, has a plan for you to review, or an MCP server is asking you something. Pressing Esc in Claude Code takes the bar back to Ready.
+
 <img width="1085" height="30" alt="Touch Bar Shot 2026-11-20 at 5 14 10 PM" src="https://github.com/user-attachments/assets/0b59dc49-53f1-4e6f-96f6-c5e7075de15d" />
 
 <br>
@@ -38,7 +40,7 @@ A little Claude guy on your MacBook Touch Bar that shows what Claude Code is doi
 ## Tap and hold (｡- .•)
 
 - **Tap** the mascot to jump back to your Claude session.
-- **Hold** the mascot to see details about the session.
+- **Hold** the mascot to see details about the session, starting with the chat's name.
 
 What you see depends on where you're using Claude Code:
 
@@ -123,6 +125,7 @@ You only need to install once. After that:
 - **After changing the code:** `./build.sh`, then quit Touchbar Claude from its menu bar icon and open it again
 - **Preview an animation:** menu bar icon → Preview animation
 - **Stop it:** menu bar icon → Quit Touchbar Claude
+- **Answer from the Touch Bar:** when Claude asks for permission, Allow / Always allow / Deny buttons appear next to Claude; when it asks a question with one answer, its options do. The dialog in Claude stays up too, and whichever you answer first counts. Questions with several parts or several answers are answered in Claude. Only one request is shown at a time: if Claude asks about two tools at once, answer the other in Claude.
 
 <br>
 
@@ -146,6 +149,8 @@ Then run the installer again. It rebuilds the app, refreshes the Claude Code hoo
 ```
 
 If you set it up to start at login, use `./install.sh --login` instead.
+
+To stop it starting at login (the app and the hooks stay), run `./install.sh --no-login`.
 
 To hear about new versions, click **Watch → Custom → Releases** at the top of the GitHub page.
 

@@ -43,11 +43,17 @@ enum PrivateTouchBar {
 // MARK: - Status model (reads the files the Claude Code hook writes)
 
 final class StatusModel {
-    struct Session { var id: String; var state: String; var since: Double; var workStart: Double; var updated: Double; var tool: String }
+    struct Session {
+        var id: String; var state: String; var since: Double; var workStart: Double; var updated: Double; var tool: String
+        var transcript = ""
+    }
 
-    static let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar/sessions")
+    static let base = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar")
+    static let dir = base.appendingPathComponent("sessions")
     static let doneHold: Double = 60         // wave the flag this long, then go back to idle
-    static let staleWorking: Double = 20 * 60
+    /// Backstop only: an interrupted turn (Esc) is read from the transcript, and a session whose Claude
+    /// process has gone is dropped, so a long quiet tool run (a big build) no longer drops out of Building.
+    static let staleWorking: Double = 3 * 3600
 
     private(set) var mood: Mood = .idle
     private(set) var animStart = CACurrentMediaTime()
@@ -60,7 +66,7 @@ final class StatusModel {
         let now = CACurrentMediaTime()
         guard now - lastPoll >= 0.4 else { return }
         lastPoll = now
-        sessions = Self.readSessions()
+        sessions = readSessions()
         var m = computeMood()
         if let p = preview {
             if now < p.until { m = p.mood } else { preview = nil }
@@ -82,20 +88,45 @@ final class StatusModel {
         onMoodChange?(m)
     }
 
-    private static func readSessions() -> [Session] {
+    private static var metaDir: URL { dir.deletingLastPathComponent().appendingPathComponent("meta") }
+
+    private func readSessions() -> [Session] {
         let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(atPath: dir.path) else { return [] }
+        guard let files = try? fm.contentsOfDirectory(atPath: Self.dir.path) else { return [] }
         let now = Date().timeIntervalSince1970
         var out: [Session] = []
-        for f in files where !f.hasPrefix(".") {
-            let url = dir.appendingPathComponent(f)
+        for f in files where !f.hasPrefix(".") && !f.hasSuffix(".tmp") {
+            let url = Self.dir.appendingPathComponent(f)
             guard let s = try? String(contentsOf: url, encoding: .utf8) else { continue }
             let parts = s.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: " ", maxSplits: 4).map(String.init)
             guard parts.count >= 4, let since = Double(parts[1]), let ws = Double(parts[2]), let up = Double(parts[3]) else { continue }
-            if now - up > 12 * 3600 { try? fm.removeItem(at: url); continue }   // abandoned session
-            out.append(Session(id: f, state: parts[0], since: since, workStart: ws, updated: up, tool: parts.count > 4 ? parts[4] : ""))
+            let metaURL = Self.metaDir.appendingPathComponent(f)
+            if now - up > 12 * 3600 {   // abandoned session
+                try? fm.removeItem(at: url); try? fm.removeItem(at: metaURL); continue
+            }
+            var session = Session(id: f, state: parts[0], since: since, workStart: ws, updated: up, tool: parts.count > 4 ? parts[4] : "")
+            if session.state == "working" || session.state == "waiting" {
+                let meta = (try? String(contentsOf: metaURL, encoding: .utf8))?.components(separatedBy: "\n") ?? []
+                // Line 7: the Claude Code process. Gone without a SessionEnd (closed terminal, crash): drop it.
+                if meta.count > 6, let pid = pid_t(meta[6]), pid > 1, kill(pid, 0) != 0, errno == ESRCH {
+                    try? fm.removeItem(at: url); try? fm.removeItem(at: metaURL); continue
+                }
+                session.transcript = meta.first ?? ""
+                // Esc doesn't run the Stop hook, but the transcript records the interrupt.
+                if wasInterrupted(session) { session.state = "idle" }
+            }
+            out.append(session)
         }
         return out
+    }
+
+    /// True if the session's transcript ends with "[Request interrupted by user]" written after its last hook.
+    private func wasInterrupted(_ s: Session) -> Bool {
+        guard !s.transcript.isEmpty,
+              let mod = (try? FileManager.default.attributesOfItem(atPath: s.transcript))?[.modificationDate] as? Date,
+              mod.timeIntervalSince1970 >= s.updated - 1,    // nothing written since the hook: skip the read
+              let at = reader.interruptedAt(transcript: s.transcript) else { return false }
+        return at.timeIntervalSince1970 > s.updated - 1
     }
 
     var working: [Session] {
@@ -203,8 +234,14 @@ final class StatusModel {
             return Scene(mood: .idle, t: t, title: "Ready", subtitle: "Waiting for your prompt")
         case .waiting:
             let n = waiting.count
-            return Scene(mood: .waiting, t: t, title: "Needs you",
-                         subtitle: n > 1 ? "\(n) sessions are asking for permission" : "Claude is asking for permission")
+            var sub = "Claude is asking for permission"
+            switch waiting.max(by: { $0.updated < $1.updated })?.tool ?? "" {
+            case "AskUserQuestion": sub = "Claude has a question for you"
+            case "ExitPlanMode": sub = "Claude's plan is ready for review"
+            default: break
+            }
+            if n > 1 { sub = "\(n) sessions are waiting for you" }
+            return Scene(mood: .waiting, t: t, title: "Needs you", subtitle: sub)
         case .working:
             let dots = String(repeating: ".", count: Int(t * 2.5) % 4)
             let w = working.sorted { $0.updated > $1.updated }
@@ -325,6 +362,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     let model = StatusModel()
     let trayId = NSTouchBarItem.Identifier("com.touchbarclaude.tray")
     let mainId = NSTouchBarItem.Identifier("com.touchbarclaude.main")
+    let askId = NSTouchBarItem.Identifier("com.touchbarclaude.ask")
+    var askRow: AskRow!
+    /// The request whose buttons are on the bar, and the ones already answered from it.
+    private var askKey: String?
+    private var answered: Set<String> = []
+    private var lastAskCheck = 0.0
     var bar: NSTouchBar!
     var trayView: MascotView!
     var fullView: MascotView!
@@ -343,6 +386,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     /// the bar steps aside so the Touch Bar shows the screenshot controls (Cancel, Options...).
     private var steppedAside = false
     private var lastScreenshotCheck = 0.0
+    /// Whether the full bar is presented (otherwise only the small tray item can be on screen).
+    private var barShown = false
+    /// No drawing while the displays sleep or another user is logged in at the screen.
+    private var screensAsleep = false, sessionInactive = false
     private static let screenshotApps: Set<String> = ["com.apple.screencaptureui", "com.apple.screencapture", "com.apple.Screenshot"]
 
     /// Checks window owners only (no window titles or contents, so no Screen Recording permission).
@@ -357,6 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     }
 
     private func checkScreenshot() {
+        guard barShown || steppedAside else { return }   // nothing to step aside from
         let now = CACurrentMediaTime()
         guard now - lastScreenshotCheck > 0.4 else { return }
         lastScreenshotCheck = now
@@ -391,6 +439,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             self?.fullView.detailsUntil = CACurrentMediaTime() + 15
         }
         fullView.onTap = { [weak self] in self?.model.activateFocusApp() }
+        askRow = AskRow(model: model)
+        askRow.mascot.onTap = { [weak self] in self?.model.activateFocusApp() }
+        askRow.onAnswer = { [weak self] ask, choice in
+            ask.answer(choice)
+            self?.answered.insert(ask.key)
+            self?.checkAsk(force: true)
+        }
         fullView.onLongPress = { [weak self] in self?.fullView.toggleDetails() }
 
         bar = NSTouchBar()
@@ -404,6 +459,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         PrivateTouchBar.showCloseBox(false)   // no ✕: hide the bar from the menu bar icon instead
 
         setupMenuBar()
+        // Tells the hook it's worth waiting for a tap on the Touch Bar.
+        try? FileManager.default.createDirectory(at: StatusModel.base, withIntermediateDirectories: true)
+        try? "\(getpid())\n".write(to: pidFile, atomically: true, encoding: .utf8)
 
         model.onMoodChange = { [weak self] m in
             guard let self, !self.steppedAside else { return }
@@ -412,19 +470,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         model.tick()
         showBar()
 
-        timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.frame() }
-        RunLoop.main.add(timer!, forMode: .common)
+        let ws = NSWorkspace.shared.notificationCenter
+        ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.screensAsleep = true; self?.updateTimer() }
+        ws.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.screensAsleep = false; self?.updateTimer() }
+        ws.addObserver(forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.sessionInactive = true; self?.updateTimer() }
+        ws.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.sessionInactive = false; self?.updateTimer() }
+        updateTimer()
+    }
+
+    private var pidFile: URL { StatusModel.base.appendingPathComponent("app.pid") }
+
+    func applicationWillTerminate(_ n: Notification) {
+        try? FileManager.default.removeItem(at: pidFile)
+    }
+
+    /// Swaps the bar to answer buttons while a waiting session has handed over its request.
+    private func checkAsk(force: Bool = false) {
+        let now = CACurrentMediaTime()
+        guard force || now - lastAskCheck > 0.3 else { return }
+        lastAskCheck = now
+        var ask: PendingAsk?
+        var live: Set<String> = []
+        let waiting = model.sessions.filter { $0.state == "waiting" }.sorted { $0.updated > $1.updated }
+        search: for s in waiting {
+            for p in PendingAsk.pending(sid: s.id) {
+                live.insert(p.key)
+                if answered.contains(p.key) { continue }
+                if p.key == askKey { return }   // already showing it
+                if let a = PendingAsk.load(p.url, key: p.key) { ask = a; break search }
+            }
+        }
+        answered.formIntersection(live)   // forget requests whose hook has finished
+        guard ask?.key != askKey else { return }
+        askKey = ask?.key
+        if let ask {
+            askRow.show(ask)
+            bar.defaultItemIdentifiers = [askId]
+            if !barShown && !steppedAside { showBar() }   // a new request brings the bar back
+        } else {
+            bar.defaultItemIdentifiers = [mainId]
+        }
+    }
+
+    /// Runs the 30 fps frame timer only while the Touch Bar can be seen.
+    private func updateTimer() {
+        let run = !screensAsleep && !sessionInactive
+        if run, timer == nil {
+            timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.frame() }
+            RunLoop.main.add(timer!, forMode: .common)
+            frame()
+        } else if !run {
+            timer?.invalidate()
+            timer = nil
+        }
     }
 
     private func frame() {
         model.tick()
+        checkAsk()
         checkScreenshot()
-        fullView.needsDisplay = true
+        if barShown && !steppedAside { (askKey == nil ? fullView : askRow.mascot).needsDisplay = true }
         trayView.needsDisplay = true
     }
 
-    @objc func showBar() { PrivateTouchBar.present(bar, trayId: trayId) }
-    @objc func hideBar() { PrivateTouchBar.minimize(bar) }
+    @objc func showBar() { barShown = true; PrivateTouchBar.present(bar, trayId: trayId) }
+    @objc func hideBar() { barShown = false; PrivateTouchBar.minimize(bar) }
 
     @objc private func toggleKeep(_ sender: NSMenuItem) {
         keepShowing.toggle()
@@ -433,6 +547,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     }
 
     func touchBar(_ touchBar: NSTouchBar, makeItemForIdentifier id: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
+        if id == askId {
+            let item = NSCustomTouchBarItem(identifier: id)
+            item.view = askRow
+            return item
+        }
         guard id == mainId else { return nil }
         let item = NSCustomTouchBarItem(identifier: id)
         item.view = fullView
