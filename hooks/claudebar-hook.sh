@@ -52,7 +52,7 @@ f="$dir/$sid"
 m="$meta/$sid"
 
 if [ "$state" = "end" ]; then
-  rm -f "$f" "$m" "$base/ask/$sid.json" "$base/ask/$sid.answer"
+  rm -f "$f" "$m" "$base/ask/$sid".*
   exit 0
 fi
 
@@ -80,7 +80,9 @@ if [ -n "$refresh" ]; then
     if [ -f "$m" ] && [ "$event" != "SessionStart" ]; then
       { read -r _; read -r _; read -r app; read -r chain; read -r _; read -r _; read -r cpid; } < "$m"
     fi
-    if [ -z "$chain" ]; then
+    # No Claude pid yet (a session that was running when Touchbar Claude was updated): look again.
+    if [ -z "$chain" ] || [ -z "$cpid" ]; then
+      chain=""
       app=$(printf '%s' "${__CFBundleIdentifier:-}" | tr -cd 'A-Za-z0-9._-')
       p=$PPID; i=0; cpid=""
       while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null && [ $i -lt 15 ]; do
@@ -112,50 +114,61 @@ GIT
   fi
 fi
 
-now=$(date +%s)
-pstate=""; psince=$now; pwork=$now; ptool=""
-if [ -f "$f" ]; then
-  read -r pstate psince pwork _updated ptool < "$f"
-fi
-# A notification about the same wait carries no tool name: keep the one we had.
-[ -z "$tool" ] && [ "$pstate" = "$state" ] && tool=$ptool
-
-since=$now; work=$now
-case "$state" in
-  working)
-    if [ "$pstate" = "working" ] || [ "$pstate" = "waiting" ]; then work=$pwork; fi
-    [ "$pstate" = "working" ] && since=$psince
-    ;;
-  waiting|done)
-    if [ "$pstate" = "working" ] || [ "$pstate" = "waiting" ]; then work=$pwork; fi
-    [ "$pstate" = "$state" ] && since=$psince
-    ;;
-esac
-
-printf '%s %s %s %s %s\n' "$state" "$since" "$work" "$now" "$tool" > "$f.tmp" && mv -f "$f.tmp" "$f"
+# write_state STATE: saves the session's state, keeping when its turn started.
+write_state() {
+  local st=$1 now since work pstate psince pwork ptool
+  now=$(date +%s)
+  pstate=""; psince=$now; pwork=$now; ptool=""
+  [ -f "$f" ] && read -r pstate psince pwork _ ptool < "$f"
+  # A notification about the same wait carries no tool name: keep the one we had.
+  [ -z "$tool" ] && [ "$pstate" = "$st" ] && tool=$ptool
+  since=$now; work=$now
+  case "$st" in
+    working)
+      if [ "$pstate" = "working" ] || [ "$pstate" = "waiting" ]; then work=$pwork; fi
+      [ "$pstate" = "working" ] && since=$psince
+      ;;
+    waiting|done)
+      if [ "$pstate" = "working" ] || [ "$pstate" = "waiting" ]; then work=$pwork; fi
+      [ "$pstate" = "$st" ] && since=$psince
+      ;;
+  esac
+  printf '%s %s %s %s %s\n' "$st" "$since" "$work" "$now" "$tool" > "$f.$$.tmp" && mv -f "$f.$$.tmp" "$f"
+}
+write_state "$state"
 
 # Answer buttons on the Touch Bar. Claude Code shows its own dialog while this hook runs and takes
 # whichever answer comes first, so the hook hands the request to the app and waits for a tap.
-# It stops waiting as soon as the session moves on (you answered in Claude, or pressed Esc and
-# started again), or after 5 minutes. Only while the app is running.
+# Each request gets its own files (ask/<session>.<hook pid>.json / .answer), so two requests in one
+# session can't get each other's answers.
+# It stops waiting when:
+#   - an answer is tapped (printed as this hook's decision);
+#   - the session moves on (answered in Claude, Esc, or another tool of the same turn starting);
+#   - Touchbar Claude quits;
+#   - Claude Code stops the hook;
+#   - after 290 s, inside the 310 s hook timeout.
 if [ "$event" = "PermissionRequest" ] && [ -f "$base/app.pid" ]; then
   read -r apid < "$base/app.pid"
-  if [ -n "$apid" ] && kill -0 "$apid" 2>/dev/null; then
-    a="$base/ask/$sid"
+  acomm=$(ps -o comm= -p "${apid:-0}" 2>/dev/null)   # a pid left by a crash may belong to something else now
+  if [ "${acomm##*/}" = "TouchbarClaude" ]; then
+    a="$base/ask/$sid.$$"
     [ -d "$base/ask" ] || mkdir -p "$base/ask"
-    rm -f "$a.answer"
+    trap 'rm -f "$a.json" "$a.tmp" "$a.answer"' EXIT
+    # Stopped by Claude Code (its dialog was answered first): the bar shouldn't keep saying "Needs you".
+    trap 'write_state working; exit 0' TERM INT HUP
     printf '%s' "$input" > "$a.tmp" && mv -f "$a.tmp" "$a.json"
-    i=0
-    while [ $i -lt 1500 ]; do
-      [ -f "$a.answer" ] && break
-      [ -f "$a.json" ] || break
-      read -r st _ < "$f"
+    limit=$((SECONDS + 290))
+    while [ $SECONDS -lt $limit ]; do
+      if [ -f "$a.answer" ]; then
+        cat "$a.answer"
+        write_state working   # Claude carries on (allowed) or reads the denial: it's working again
+        break
+      fi
+      kill -0 "$apid" 2>/dev/null || break
+      read -r st _ < "$f" || break
       [ "$st" = "waiting" ] || break
       sleep 0.2
-      i=$((i + 1))
     done
-    [ -f "$a.answer" ] && cat "$a.answer"
-    rm -f "$a.json" "$a.answer"
   fi
 fi
 exit 0

@@ -32,20 +32,6 @@ enum PrivateTouchBar {
         unsafeBitCast(method_getImplementation(m), to: F.self)(NSTouchBar.self, sel, bar, trayId.rawValue as NSString)
     }
 
-    /// Placement 1 covers the whole Touch Bar, Esc and the Control Strip included. Used when the
-    /// Touch Bar is set to show the Expanded Control Strip, where the normal placement can't be seen.
-    static func presentFullScreen(_ bar: NSTouchBar, trayId: NSTouchBarItem.Identifier) {
-        let sel = NSSelectorFromString("presentSystemModalTouchBar:placement:systemTrayItemIdentifier:")
-        guard let m = class_getClassMethod(NSTouchBar.self, sel) else { return present(bar, trayId: trayId) }
-        typealias F = @convention(c) (AnyClass, Selector, NSTouchBar, Int64, NSString) -> Void
-        unsafeBitCast(method_getImplementation(m), to: F.self)(NSTouchBar.self, sel, bar, 1, trayId.rawValue as NSString)
-    }
-
-    /// True when System Settings > Keyboard > Touch Bar shows the Expanded Control Strip.
-    static var expandedControlStrip: Bool {
-        UserDefaults(suiteName: "com.apple.touchbar.agent")?.string(forKey: "PresentationModeGlobal") == "fullControlStrip"
-    }
-
     static func minimize(_ bar: NSTouchBar) {
         let sel = NSSelectorFromString("minimizeSystemModalTouchBar:")
         guard let m = class_getClassMethod(NSTouchBar.self, sel) else { return }
@@ -62,9 +48,7 @@ final class StatusModel {
         var transcript = ""
     }
 
-    /// ~/.claude/claudebar, or CLAUDEBAR_HOME (for trying the app against test files).
-    static let base = ProcessInfo.processInfo.environment["CLAUDEBAR_HOME"].map { URL(fileURLWithPath: $0) }
-        ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar")
+    static let base = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar")
     static let dir = base.appendingPathComponent("sessions")
     static let doneHold: Double = 60         // wave the flag this long, then go back to idle
     /// Backstop only: an interrupted turn (Esc) is read from the transcript, and a session whose Claude
@@ -404,14 +388,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     private var lastScreenshotCheck = 0.0
     /// Whether the full bar is presented (otherwise only the small tray item can be on screen).
     private var barShown = false
-    /// Expanded Control Strip mode: the bar takes over the whole Touch Bar (hiding Esc), so it
-    /// only pops up for a few seconds and then gives the Touch Bar back.
-    private var takeover = false
-    private var hideAt = 0.0
-    private var popupSeconds: Double {
-        let v = UserDefaults.standard.double(forKey: "popupSeconds")
-        return v > 0 ? v : 10
-    }
     /// No drawing while the displays sleep or another user is logged in at the screen.
     private var screensAsleep = false, sessionInactive = false
     private static let screenshotApps: Set<String> = ["com.apple.screencaptureui", "com.apple.screencapture", "com.apple.Screenshot"]
@@ -438,7 +414,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             PrivateTouchBar.minimize(bar)
         } else if !on, steppedAside {
             steppedAside = false
-            if keepShowing && !takeover { showBar() }
+            if keepShowing { showBar() }
         }
     }
 
@@ -462,10 +438,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             self?.showBar()
             self?.fullView.detailsUntil = CACurrentMediaTime() + 15
         }
-        fullView.onTap = { [weak self] in
-            self?.model.activateFocusApp()
-            if self?.takeover == true { self?.hideBar() }   // give Esc back right away
-        }
+        fullView.onTap = { [weak self] in self?.model.activateFocusApp() }
         askRow = AskRow(model: model)
         askRow.mascot.onTap = { [weak self] in self?.model.activateFocusApp() }
         askRow.onAnswer = { [weak self] ask, choice in
@@ -473,10 +446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             self?.answered.insert(ask.key)
             self?.checkAsk(force: true)
         }
-        fullView.onLongPress = { [weak self] in
-            self?.fullView.toggleDetails()
-            self?.extendPopup()
-        }
+        fullView.onLongPress = { [weak self] in self?.fullView.toggleDetails() }
 
         bar = NSTouchBar()
         bar.delegate = self
@@ -495,8 +465,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
         model.onMoodChange = { [weak self] m in
             guard let self, !self.steppedAside else { return }
-            // Covering Esc just to say "Ready" isn't worth it in Expanded Control Strip mode.
-            if m == .idle && PrivateTouchBar.expandedControlStrip { return }
             if self.keepShowing || (self.autoShow && m != .idle) { self.showBar() }
         }
         model.tick()
@@ -526,14 +494,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         guard force || now - lastAskCheck > 0.3 else { return }
         lastAskCheck = now
         var ask: PendingAsk?
+        var live: Set<String> = []
         let waiting = model.sessions.filter { $0.state == "waiting" }.sorted { $0.updated > $1.updated }
-        for s in waiting {
-            guard let stamp = PendingAsk.stamp(sid: s.id) else { continue }
-            let key = "\(s.id) \(stamp.timeIntervalSince1970)"
-            if answered.contains(key) { continue }
-            if key == askKey { return }   // already showing it
-            if let a = PendingAsk.load(sid: s.id) { ask = a; break }
+        search: for s in waiting {
+            for p in PendingAsk.pending(sid: s.id) {
+                live.insert(p.key)
+                if answered.contains(p.key) { continue }
+                if p.key == askKey { return }   // already showing it
+                if let a = PendingAsk.load(p.url, key: p.key) { ask = a; break search }
+            }
         }
+        answered.formIntersection(live)   // forget requests whose hook has finished
         guard ask?.key != askKey else { return }
         askKey = ask?.key
         if let ask {
@@ -542,7 +513,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             if !barShown && !steppedAside { showBar() }   // a new request brings the bar back
         } else {
             bar.defaultItemIdentifiers = [mainId]
-            if answered.count > 50 { answered.removeAll() }
         }
     }
 
@@ -563,25 +533,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         model.tick()
         checkAsk()
         checkScreenshot()
-        // "Needs you" stays until it's answered (or you tap Claude); the rest goes after a few seconds.
-        if barShown && takeover && model.mood == .waiting { extendPopup() }
-        if barShown && takeover && CACurrentMediaTime() > hideAt && !fullView.showingDetails { hideBar() }
         if barShown && !steppedAside { (askKey == nil ? fullView : askRow.mascot).needsDisplay = true }
         trayView.needsDisplay = true
     }
 
-    @objc func showBar() {
-        takeover = PrivateTouchBar.expandedControlStrip   // read each time: the setting can change
-        if takeover {
-            extendPopup()
-            if !barShown { PrivateTouchBar.presentFullScreen(bar, trayId: trayId) }
-        } else {
-            PrivateTouchBar.present(bar, trayId: trayId)
-        }
-        barShown = true
-    }
+    @objc func showBar() { barShown = true; PrivateTouchBar.present(bar, trayId: trayId) }
     @objc func hideBar() { barShown = false; PrivateTouchBar.minimize(bar) }
-    private func extendPopup() { hideAt = CACurrentMediaTime() + popupSeconds }
 
     @objc private func toggleKeep(_ sender: NSMenuItem) {
         keepShowing.toggle()

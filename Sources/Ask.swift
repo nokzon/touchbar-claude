@@ -1,30 +1,36 @@
 import Cocoa
 
 /// A permission request or question Claude Code is waiting on, handed over by the hook as
-/// ask/<session>.json. Tapping a choice writes ask/<session>.answer, which the hook prints as its
-/// PermissionRequest decision. Claude Code keeps its own dialog up meanwhile: the first answer wins.
+/// ask/<session>.<hook pid>.json. Tapping a choice writes the matching .answer file, which that hook
+/// prints as its PermissionRequest decision. Claude Code keeps its own dialog up meanwhile: the first
+/// answer wins.
 struct PendingAsk {
     struct Choice { let label: String; let output: [String: Any]; let primary: Bool }
 
-    let key: String          // session + file date: a new request gets new buttons
+    let key: String          // file name + date: a new request gets new buttons
     let path: URL
     let title: String        // shown before the buttons
     let choices: [Choice]
 
     static var dir: URL { StatusModel.base.appendingPathComponent("ask") }
 
-    static func stamp(sid: String) -> Date? {
-        let path = dir.appendingPathComponent(sid + ".json").path
-        return (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+    /// The session's pending requests, newest first, with the key each would be shown under.
+    static func pending(sid: String) -> [(url: URL, key: String)] {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return [] }
+        let found = names.filter { $0.hasPrefix(sid + ".") && $0.hasSuffix(".json") }.compactMap { name -> (URL, Date)? in
+            let url = dir.appendingPathComponent(name)
+            guard let date = (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date else { return nil }
+            return (url, date)
+        }
+        return found.sorted { $0.1 > $1.1 }.map { ($0.0, "\($0.0.lastPathComponent) \($0.1.timeIntervalSince1970)") }
     }
 
-    static func load(sid: String) -> PendingAsk? {
-        let url = dir.appendingPathComponent(sid + ".json")
-        guard let stamp = stamp(sid: sid), let data = try? Data(contentsOf: url),
+    static func load(_ url: URL, key: String) -> PendingAsk? {
+        guard let data = try? Data(contentsOf: url),
               let p = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
         let tool = p["tool_name"] as? String ?? ""
         let input = p["tool_input"] as? [String: Any] ?? [:]
-        let key = "\(sid) \(stamp.timeIntervalSince1970)"
         func decision(_ d: [String: Any]) -> [String: Any] {
             ["hookSpecificOutput": ["hookEventName": "PermissionRequest", "decision": d]]
         }

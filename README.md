@@ -40,7 +40,7 @@ Shown while Claude asks for permission, asks you a question, has a plan for you 
 ## Tap and hold (｡- .•)
 
 - **Tap** the mascot to jump back to your Claude session.
-- **Hold** the mascot to see details about the session.
+- **Hold** the mascot to see details about the session, starting with the chat's name.
 
 What you see depends on where you're using Claude Code:
 
@@ -125,8 +125,7 @@ You only need to install once. After that:
 - **After changing the code:** `./build.sh`, then quit Touchbar Claude from its menu bar icon and open it again
 - **Preview an animation:** menu bar icon → Preview animation
 - **Stop it:** menu bar icon → Quit Touchbar Claude
-- **Answer from the Touch Bar:** when Claude asks for permission, Allow / Always allow / Deny buttons appear next to Claude; when it asks a question with one answer, its options do. The dialog in Claude stays up too, and whichever you answer first counts. Questions with several parts or several answers are answered in Claude.
-- **Expanded Control Strip:** if your Touch Bar is set to show the Expanded Control Strip, Claude takes over the whole Touch Bar (Esc included) for 10 seconds when Building or Done starts, and for as long as Claude needs you, then gives it back. Tap Claude to jump to its app and get the Touch Bar back right away. To change how long it stays: `defaults write com.touchbarclaude.app popupSeconds -float 8`
+- **Answer from the Touch Bar:** when Claude asks for permission, Allow / Always allow / Deny buttons appear next to Claude; when it asks a question with one answer, its options do. The dialog in Claude stays up too, and whichever you answer first counts. Questions with several parts or several answers are answered in Claude. Only one request is shown at a time: if Claude asks about two tools at once, answer the other in Claude.
 
 <br>
 
