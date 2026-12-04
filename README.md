@@ -78,6 +78,33 @@ If you use your own status line, see [Already have a status line?](#already-have
 
 <br>
 
+## Talk instead of typing (๑•́ ᴗ •̀๑)
+
+There's a mic button next to the mascot. Whenever Claude is waiting on you, tap it, say what you
+want, and your words are typed straight into the prompt you were already looking at — no switching
+windows, no Dictation panel.
+
+- **Tap the mic** to start listening. The button turns Claude orange and the bars move with your voice.
+- **Stop talking** (or tap again) and the text lands in the prompt.
+- **Hold the mic** while it's listening to throw the words away.
+- Return stays yours to press, so you can read the prompt over before you send it.
+
+The mic is dim while Claude is building, because there's no prompt to dictate into yet.
+Don't want it at all? Menu bar icon → **Mic for dictating prompts**.
+
+The first time you use it macOS asks for three things, once each:
+
+| Permission | Why |
+|---|---|
+| Microphone | to hear you |
+| Speech Recognition | to turn what you said into text |
+| Accessibility | to type the text into your editor or terminal |
+
+Accessibility lives in System Settings → Privacy & Security → Accessibility. Until you allow it,
+dictation falls back to putting the words on your clipboard so nothing is lost.
+
+<br>
+
 ## Install („• ֊ •„)
 
 Open Terminal and go to the project folder:

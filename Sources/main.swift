@@ -325,9 +325,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     let model = StatusModel()
     let trayId = NSTouchBarItem.Identifier("com.touchbarclaude.tray")
     let mainId = NSTouchBarItem.Identifier("com.touchbarclaude.main")
+    let micId = NSTouchBarItem.Identifier("com.touchbarclaude.mic")
     var bar: NSTouchBar!
     var trayView: MascotView!
     var fullView: MascotView!
+    var micView: MicView!
+    let voice = VoiceDictation()
     var statusItem: NSStatusItem!
     var timer: Timer?
     let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
@@ -375,6 +378,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         set { UserDefaults.standard.set(newValue, forKey: "autoShow") }
     }
 
+    /// The mic button next to the mascot: tap it to dictate your next prompt.
+    var showMic: Bool {
+        get { UserDefaults.standard.object(forKey: "showMic") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "showMic") }
+    }
+    let micItem = NSMenuItem(title: "Mic for dictating prompts", action: nil, keyEquivalent: "")
+    /// Only while Claude is waiting on you: a prompt has to be on screen for the words to land in.
+    var micReady: Bool { model.mood != .working }
+
     func applicationDidFinishLaunching(_ n: Notification) {
         let titleFont = NSFont.systemFont(ofSize: 14, weight: .semibold)
         Renderer.workingTitleWidth = SpinnerVerbs.all
@@ -392,10 +404,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         }
         fullView.onTap = { [weak self] in self?.model.activateFocusApp() }
         fullView.onLongPress = { [weak self] in self?.fullView.toggleDetails() }
+        setupMic()
 
         bar = NSTouchBar()
         bar.delegate = self
-        bar.defaultItemIdentifiers = [mainId]
+        bar.defaultItemIdentifiers = barItems
 
         let tray = NSCustomTouchBarItem(identifier: trayId)
         tray.view = trayView
@@ -418,7 +431,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
     private func frame() {
         model.tick()
+        voice.tick()
         checkScreenshot()
+        micView.isReady = micReady
+        micView.needsDisplay = true
         fullView.needsDisplay = true
         trayView.needsDisplay = true
     }
@@ -433,11 +449,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     }
 
     func touchBar(_ touchBar: NSTouchBar, makeItemForIdentifier id: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
-        guard id == mainId else { return nil }
+        let view: NSView?
+        switch id {
+        case mainId: view = fullView
+        case micId: view = micView
+        default: view = nil
+        }
+        guard let view else { return nil }
         let item = NSCustomTouchBarItem(identifier: id)
-        item.view = fullView
+        item.view = view
         return item
     }
+
+    // MARK: Dictation
+
+    /// Tap: start talking, tap again (or just stop talking) to drop the words into the prompt.
+    /// Long-press while listening: throw them away.
+    private func setupMic() {
+        micView = MicView(voice: voice)
+        micView.widthAnchor.constraint(equalToConstant: MicView.width).isActive = true
+        micView.isReady = micReady
+        micView.onTap = { [weak self] in
+            guard let self else { return }
+            if self.voice.isOn {
+                self.voice.stop(insert: true)
+            } else if self.micReady {
+                self.voice.start()
+            }
+        }
+        micView.onLongPress = { [weak self] in self?.voice.stop(insert: false) }
+        voice.onFinish = { [weak self] said in
+            guard let self else { return }
+            self.model.activateFocusApp()
+            guard PromptTyper.isTrusted else {
+                // No Accessibility permission yet: park the words on the clipboard so none are lost.
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(said, forType: .string)
+                PromptTyper.askForAccessibility()
+                return
+            }
+            // Give the prompt a moment to come forward and take focus before typing into it.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { PromptTyper.type(said) }
+        }
+    }
+
+    private var barItems: [NSTouchBarItem.Identifier] { showMic ? [mainId, micId] : [mainId] }
 
     // MARK: Menu bar
 
@@ -458,6 +514,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         let auto = menu.addItem(withTitle: "Pop up when status changes", action: #selector(toggleAuto(_:)), keyEquivalent: "")
         auto.target = self
         auto.state = autoShow ? .on : .off
+        micItem.action = #selector(toggleMic(_:))
+        micItem.target = self
+        micItem.state = showMic ? .on : .off
+        menu.addItem(micItem)
         menu.addItem(.separator())
         let previewMenu = NSMenu()
         for (title, m) in [("Idle", Mood.idle), ("Building", .working), ("Needs you", .waiting), ("Done + flag", .done)] {
@@ -475,6 +535,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     func menuWillOpen(_ menu: NSMenu) {
         let s = model.scene()
         statusLine.title = "\(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))) — \(s.subtitle)"
+    }
+
+    @objc private func toggleMic(_ sender: NSMenuItem) {
+        showMic.toggle()
+        sender.state = showMic ? .on : .off
+        if !showMic { voice.stop(insert: false) }
+        bar.defaultItemIdentifiers = barItems
+        showBar()
     }
 
     @objc private func toggleAuto(_ sender: NSMenuItem) {
