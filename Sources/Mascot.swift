@@ -5,10 +5,95 @@ import QuartzCore
 // 1-unit grid where the body spans x 6...100 and the feet touch the ground at y = 84.
 // Everything is drawn procedurally every frame from the current mood + elapsed time.
 
-enum Mood: String { case idle, working, waiting, done }
+enum Mood: String, CaseIterable {
+    // The basics
+    case idle, working, waiting, done
+    // What Claude is doing right now (from the tool in use)
+    case reading, searching, surfing, typing, testing, installing, shipping, planning, studying, plugging
+    // How the turn is going
+    case thinking, subagent, compacting, juggling, marathon
+    // Feelings and events
+    case sleeping, tired, stuffed, nudge, hello, bye, oops, denied, broken, victory, thumbsup
+    // Idle hobbies
+    case dancing, fishing, coffee, stargazing
+
+    var dotted: Bool {
+        switch self {
+        case .working, .reading, .searching, .surfing, .typing, .testing, .installing, .shipping, .planning,
+             .studying, .plugging, .thinking, .subagent, .compacting, .juggling, .marathon: return true
+        default: return false
+        }
+    }
+    /// Title for the bar (the working mood shows spinner verbs instead).
+    var title: String {
+        switch self {
+        case .idle: return "Ready"
+        case .working: return "Building"
+        case .waiting: return "Needs you"
+        case .done, .thumbsup: return "Done!"
+        case .reading: return "Reading"
+        case .searching: return "Searching"
+        case .surfing: return "Surfing"
+        case .typing: return "Typing"
+        case .testing: return "Testing"
+        case .installing: return "Installing"
+        case .shipping: return "Shipping"
+        case .planning: return "Planning"
+        case .studying: return "Studying"
+        case .plugging: return "Plugging in"
+        case .thinking: return "Thinking"
+        case .subagent: return "Delegating"
+        case .compacting: return "Compacting"
+        case .juggling: return "Juggling"
+        case .marathon: return "Still going"
+        case .sleeping: return "Zzz"
+        case .tired: return "Running low"
+        case .stuffed: return "Stuffed"
+        case .nudge: return "Your turn"
+        case .hello: return "Hello!"
+        case .bye: return "See you!"
+        case .oops: return "Oops!"
+        case .denied: return "Denied"
+        case .broken: return "Hit a snag"
+        case .victory: return "Victory!"
+        case .dancing: return "Vibing"
+        case .fishing: return "Fishing"
+        case .coffee: return "Coffee break"
+        case .stargazing: return "Stargazing"
+        }
+    }
+    var menuTitle: String {
+        switch self {
+        case .idle: return "Idle"
+        case .working: return "Building (hammer)"
+        case .waiting: return "Needs you"
+        case .done: return "Done + flag"
+        case .thumbsup: return "Quick done (thumbs up)"
+        case .victory: return "Long turn done (trophy)"
+        case .tired: return "Low on plan usage"
+        case .stuffed: return "Context almost full"
+        case .subagent: return "Subagents"
+        case .juggling: return "Several sessions"
+        case .marathon: return "Marathon turn"
+        case .nudge: return "Waiting for you"
+        default: return title
+        }
+    }
+    /// Menu groups for the preview submenu.
+    static let groups: [(String, [Mood])] = [
+        ("Basics", [.idle, .working, .waiting, .done]),
+        ("Tools", [.reading, .searching, .surfing, .typing, .testing, .installing, .shipping, .planning, .studying, .plugging]),
+        ("The turn", [.thinking, .subagent, .compacting, .juggling, .marathon]),
+        ("Feelings", [.sleeping, .tired, .stuffed, .nudge, .hello, .bye, .oops, .denied, .broken, .victory, .thumbsup]),
+        ("Hobbies", [.dancing, .fishing, .coffee, .stargazing]),
+    ]
+}
+
+/// One small square per open session, shown at the right of the bar when there are several.
+enum DotKind { case working, waiting, done, idle }
 
 struct ArmPose { var dx: CGFloat = 0; var dy: CGFloat = 0; var rot: CGFloat = 0 }
-enum EyeStyle { case normal, focused, happy }
+enum EyeStyle { case normal, focused, happy, cross, wide }
 
 struct Pose {
     var gx: CGFloat = 0, gy: CGFloat = 0
@@ -29,11 +114,14 @@ struct Scene {
     var t: Double          // seconds since this mood started
     var title: String
     var subtitle: String
+    var level: Double = 0          // tired: plan usage in percent
+    var dots: [DotKind] = []       // other open sessions
+    var agents = 0                 // subagent: how many are running
 }
 
 // MARK: - Geometry & palette
 
-private enum G {
+enum G {
     // Same proportions as the reference (Codrops article): one ~11-unit "pixel" grid.
     // Outer legs line up with the body's edges; arms are leg-width blocks on each side.
     static let body = CGRect(x: 11, y: 0, width: 85, height: 60)
@@ -52,12 +140,12 @@ private enum G {
     static let viewTop: CGFloat = -21, viewUnits: CGFloat = 110
 }
 
-private func rgb(_ v: UInt32) -> CGColor {
+func rgb(_ v: UInt32) -> CGColor {
     CGColor(srgbRed: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255,
             blue: CGFloat(v & 0xFF) / 255, alpha: 1)
 }
 
-private enum C {
+enum C {
     static let clay = rgb(0xD97757)
     static let eye = rgb(0x2A1B16)
     static let wood = rgb(0x8A5A3B)
@@ -71,21 +159,26 @@ private enum C {
     static let flagDark = rgb(0x4A4A4A)   // visible on the black Touch Bar
     static let paper = rgb(0xF4F1EA)
     static let confetti: [CGColor] = [0xD97757, 0xF2C14E, 0x6FB7E8, 0x8BD17C, 0xE86FA8, 0xF4F1EA].map(rgb)
+    static let blue = rgb(0x6FB7E8)
+    static let green = rgb(0x8BD17C)
+    static let red = rgb(0xE8665C)
+    static let grey = rgb(0x6A6A6A)
+    static let lens = CGColor(srgbRed: 0.44, green: 0.72, blue: 0.91, alpha: 0.35)
 }
 
 // MARK: - Easing / helpers (GSAP-style)
 
-private func clamp01(_ x: Double) -> Double { min(1, max(0, x)) }
-private func seg(_ t: Double, _ a: Double, _ b: Double) -> Double { clamp01((t - a) / (b - a)) }
-private func power2Out(_ x: Double) -> Double { 1 - (1 - x) * (1 - x) }
-private func power2InOut(_ x: Double) -> Double { x < 0.5 ? 2 * x * x : 1 - pow(-2 * x + 2, 2) / 2 }
-private func power3In(_ x: Double) -> Double { x * x * x }
-private func lerp(_ a: Double, _ b: Double, _ k: Double) -> Double { a + (b - a) * k }
-private func rad(_ deg: CGFloat) -> CGFloat { deg * .pi / 180 }
-private func fmod(_ a: Double, _ b: Double) -> Double { let r = a.truncatingRemainder(dividingBy: b); return r < 0 ? r + b : r }
+func clamp01(_ x: Double) -> Double { min(1, max(0, x)) }
+func seg(_ t: Double, _ a: Double, _ b: Double) -> Double { clamp01((t - a) / (b - a)) }
+func power2Out(_ x: Double) -> Double { 1 - (1 - x) * (1 - x) }
+func power2InOut(_ x: Double) -> Double { x < 0.5 ? 2 * x * x : 1 - pow(-2 * x + 2, 2) / 2 }
+func power3In(_ x: Double) -> Double { x * x * x }
+func lerp(_ a: Double, _ b: Double, _ k: Double) -> Double { a + (b - a) * k }
+func rad(_ deg: CGFloat) -> CGFloat { deg * .pi / 180 }
+func fmod(_ a: Double, _ b: Double) -> Double { let r = a.truncatingRemainder(dividingBy: b); return r < 0 ? r + b : r }
 
 /// Tiny deterministic RNG so particles look random but stay stable frame to frame.
-private struct LCG {
+struct LCG {
     var s: UInt64
     init(_ seed: Int) { s = UInt64(truncatingIfNeeded: seed &* 2654435761 &+ 1013904223) | 1 }
     mutating func next() -> Double {
@@ -96,20 +189,20 @@ private struct LCG {
 
 // MARK: - Poses per mood
 
-private func breathe(_ p: inout Pose, _ t: Double) {
+func breathe(_ p: inout Pose, _ t: Double) {
     let b = sin(t * 2 * .pi / 2.8)
     p.bodySY = 1 + 0.02 * CGFloat(b)
     p.lArm.dy -= 0.7 * CGFloat(b)
     p.rArm.dy -= 0.7 * CGFloat(b)
 }
 
-private func blink(_ p: inout Pose, _ t: Double) {
+func blink(_ p: inout Pose, _ t: Double) {
     let bt = fmod(t, 3.7)
     if bt > 3.56 || (Int(t / 3.7) % 3 == 2 && bt > 3.30 && bt < 3.42) { p.blink = 0.15 }
 }
 
 /// Lean left (k < 0) or right (k > 0): eyes, body and legs move in one beat.
-private func lean(_ p: inout Pose, _ k: Double) {
+func lean(_ p: inout Pose, _ k: Double) {
     let a = CGFloat(abs(k)), s: CGFloat = k < 0 ? -1 : 1
     p.eyeDX += 3 * s * a
     p.bodyRot += 3 * s * a
@@ -131,8 +224,8 @@ private let restAfterWalk = 1.8    // breathe and blink after arriving
 private let idleHalf = restDuration + lookDuration + walkDuration + restAfterWalk
 private let idleLoop = idleHalf * 2
 
-private func power3InOut(_ x: Double) -> Double { x < 0.5 ? 4 * x * x * x : 1 - pow(-2 * x + 2, 3) / 2 }
-private func sineOut(_ x: Double) -> Double { sin(x * .pi / 2) }
+func power3InOut(_ x: Double) -> Double { x < 0.5 ? 4 * x * x * x : 1 - pow(-2 * x + 2, 3) / 2 }
+func sineOut(_ x: Double) -> Double { sin(x * .pi / 2) }
 private func power1InOut(_ x: Double) -> Double { power2InOut(x) * 0.5 + x * 0.5 }
 
 private func idlePose(_ t: Double) -> Pose {
@@ -365,6 +458,79 @@ private func viewTop(_ sc: Scene) -> CGFloat {
     return CGFloat(lerp(Double(celebrateTop), -38, power2InOut(seg(sc.t - celebrateDuration, 0, 0.35))))
 }
 
+
+// MARK: - Poses for the extra moods
+
+private func thinkingPose(_ t: Double) -> Pose {
+    var p = Pose()
+    breathe(&p, t)
+    let sway = sin(t * 2 * .pi / 3.2)
+    p.eyeDX = CGFloat(3 + 2 * sway)          // eyes drift up and to the side, mulling it over
+    p.eyeDY = -3
+    p.bodyRot = CGFloat(1.2 * sway)
+    p.rArm.rot = CGFloat(-38 + 5 * sin(t * 2 * .pi / 1.6))   // hand up at the chin
+    if fmod(t, 4.1) > 3.95 { p.blink = 0.15 }
+    return p
+}
+
+private func readingPose(_ t: Double) -> Pose {
+    var p = Pose()
+    breathe(&p, t)
+    let s = sin(t * 2 * .pi / 2.4)
+    p.rArmReach = 11
+    p.rArm.rot = CGFloat(-8 + 16 * s)         // sweep the magnifier across the page
+    p.eyeDX = CGFloat(3 + 2.5 * s)
+    p.eyeDY = 1
+    if fmod(t, 3.3) > 3.18 { p.blink = 0.15 }
+    return p
+}
+
+private func subagentPose(_ t: Double) -> Pose {
+    var p = Pose()
+    breathe(&p, t)
+    p.rArm.rot = CGFloat(-68 + 14 * sin(t * 2 * .pi / 0.7))  // waving them off to work
+    p.eyeDX = 3
+    p.bodyRot = CGFloat(1.5 * sin(t * 2 * .pi / 0.7))
+    blink(&p, t)
+    return p
+}
+
+private func compactPose(_ t: Double) -> Pose {
+    var p = Pose()
+    let k = abs(sin(t * .pi / 1.1))           // squeeze, release, squeeze...
+    p.bodySY = 1 - 0.17 * CGFloat(k)
+    p.lArm.dx = 8 * CGFloat(k)                // hands press in on the body
+    p.rArm.dx = -8 * CGFloat(k)
+    p.lArm.dy = 3 * CGFloat(k); p.rArm.dy = 3 * CGFloat(k)
+    for i in 0..<4 { p.legSY[i] = 1 + 0.08 * CGFloat(k) }
+    p.eyes = .focused
+    return p
+}
+
+private func sleepingPose(_ t: Double) -> Pose {
+    var p = Pose()
+    let b = sin(t * 2 * .pi / 4.5)
+    p.bodySY = 1 + 0.035 * CGFloat(b)
+    p.bodyDY = 3
+    p.bodyRot = 3
+    p.lArm.dy = 3 - 1.2 * CGFloat(b); p.rArm.dy = 3 - 1.2 * CGFloat(b)
+    p.blink = 0.12                            // eyes shut
+    p.eyeDY = 2
+    return p
+}
+
+private func tiredPose(_ t: Double) -> Pose {
+    var p = Pose()
+    let b = sin(t * 2 * .pi / 3.4)
+    p.bodyDY = 4
+    p.bodySY = 0.97 + 0.015 * CGFloat(b)
+    p.bodyRot = CGFloat(1.5 * sin(t * 2 * .pi / 5))
+    p.lArm.dy = 6; p.rArm.dy = 6              // arms hang
+    p.eyes = .focused                         // heavy lids
+    p.eyeDY = 2
+    return p
+}
+
 // MARK: - Renderer
 
 enum Renderer {
@@ -377,7 +543,9 @@ enum Renderer {
         let x0: CGFloat = (compact ? bounds.minX + 2 + 10 * s0 : bounds.minX + 8 + 22 * s0) + keepCentre
 
         if !compact {
-            drawText(scene, x: bounds.minX + 8 + 22 * s0 + 206 * s0 + 10, maxX: bounds.maxX - 6, bounds: bounds)
+            var maxX = bounds.maxX - 6
+            if scene.dots.count > 1 { maxX -= drawDots(c, scene.dots, right: maxX, bounds: bounds) + 8 }
+            drawText(scene, x: bounds.minX + 8 + 22 * s0 + 206 * s0 + 10, maxX: maxX, bounds: bounds)
         }
 
         c.saveGState()
@@ -389,6 +557,7 @@ enum Renderer {
     }
 
     private static func drawStage(_ c: CGContext, _ sc: Scene, compact: Bool) {
+        if drawExtraMood(c, sc, compact: compact) { return }
         let t = sc.t
         switch sc.mood {
         case .idle:
@@ -406,6 +575,31 @@ enum Renderer {
             drawMascot(c, workingPose(t), prop: drawHammer)
             drawSparks(c, t)
 
+        case .searching:
+            if !compact { drawPage(c, t) }
+            drawMascot(c, readingPose(t), prop: drawMagnifier)
+
+        case .thinking:
+            drawMascot(c, thinkingPose(t))
+            drawThought(c, t)
+
+        case .subagent:
+            drawMascot(c, subagentPose(t))
+            drawMinis(c, t, count: max(1, min(sc.agents, 3)))
+
+        case .compacting:
+            drawPapers(c, t)
+            drawMascot(c, compactPose(t))
+
+        case .sleeping:
+            drawMascot(c, sleepingPose(t))
+            drawZzz(c, t)
+
+        case .tired:
+            drawMascot(c, tiredPose(t))
+            drawSweat(c, t)
+            drawBattery(c, t, level: sc.level)
+
         case .done:
             drawConfetti(c, t)      // behind the mascot
             if t < celebrateDuration {
@@ -414,6 +608,8 @@ enum Renderer {
                 let tf = t - celebrateDuration
                 drawMascot(c, flagPose(tf), bodyProp: { c in drawFlag(c, tf) })
             }
+
+        default: break              // handled by drawExtraMood
         }
     }
 
@@ -481,6 +677,7 @@ enum Renderer {
         }
         c.fill(G.body)
         drawEyes(c, p)
+        drawAccessory(c)
         bodyProp?(c)
         if let prop {
             c.saveGState(); applyArm(c, p.rArm, pivot: G.rPivot); prop(c); c.restoreGState()
@@ -500,6 +697,12 @@ enum Renderer {
                 c.fill(CGRect(x: x, y: y + (G.eyeSize - h) / 2, width: G.eyeSize, height: h))
             case .focused:
                 c.fill(CGRect(x: x, y: y + 3, width: G.eyeSize, height: 6))
+            case .cross:    // dizzy / knocked out: a pixel X per eye
+                for (dx, dy) in [(0, 0), (8, 0), (4, 4), (0, 8), (8, 8)] as [(CGFloat, CGFloat)] {
+                    c.fill(CGRect(x: x + dx - 1, y: y + dy, width: 4, height: 4))
+                }
+            case .wide:     // startled: eyes taller than normal
+                c.fill(CGRect(x: x - 1, y: y - 3, width: G.eyeSize + 2, height: G.eyeSize + 6))
             case .happy:
                 // Pixel ^ made of 6-unit blocks: a bar with a block under each end.
                 // Nudged slightly towards the middle of the face.
@@ -742,9 +945,139 @@ enum Renderer {
         c.restoreGState()
     }
 
+
+    // MARK: Props and effects for the extra moods
+
+    /// Magnifying glass, in right-arm space (hand end around x 107...118, y 22...44).
+    private static func drawMagnifier(_ c: CGContext) {
+        c.setFillColor(C.wood)
+        c.fill(CGRect(x: 111, y: 14, width: 6, height: 26))
+        let lx: CGFloat = 102, ly: CGFloat = -7, w: CGFloat = 25, th: CGFloat = 5
+        c.setFillColor(C.lens)
+        c.fill(CGRect(x: lx, y: ly, width: w, height: w))
+        c.setFillColor(C.steel)
+        c.fill(CGRect(x: lx, y: ly, width: w, height: th))
+        c.fill(CGRect(x: lx, y: ly + w - th, width: w, height: th))
+        c.fill(CGRect(x: lx, y: ly, width: th, height: w))
+        c.fill(CGRect(x: lx + w - th, y: ly, width: th, height: w))
+        c.setFillColor(C.clay)   // arm drawn over the handle so it stays joined to the body
+        c.fill(CGRect(x: G.rArm.minX, y: G.rArm.minY, width: G.rArm.width + 11, height: G.rArm.height))
+    }
+
+    /// A page of text lines the glass is reading; the line being read lights up.
+    private static func drawPage(_ c: CGContext, _ t: Double) {
+        c.setFillColor(C.flagDark)
+        c.fill(CGRect(x: 138, y: 8, width: 46, height: 78))
+        let widths: [CGFloat] = [34, 28, 34, 22, 34, 30, 18]
+        let active = Int(t / 0.45) % widths.count
+        for (i, w) in widths.enumerated() {
+            c.setFillColor(i == active ? C.paper : C.grey)
+            c.fill(CGRect(x: 144, y: 16 + CGFloat(i) * 10, width: w, height: 4))
+        }
+    }
+
+    /// Thought bubble with three dots that light up one after another.
+    private static func drawThought(_ c: CGContext, _ t: Double) {
+        let bob = CGFloat(1.5 * sin(t * 2 * .pi / 2))
+        c.setFillColor(C.flagDark)
+        c.fill(CGRect(x: 103, y: -3 + bob, width: 5, height: 5))
+        c.fill(CGRect(x: 110, y: -10 + bob, width: 8, height: 8))
+        c.fill(CGRect(x: 120, y: -21 + bob, width: 52, height: 22))
+        let lit = Int(t * 2.4) % 4          // 0...3 dots on
+        for i in 0..<3 {
+            c.setFillColor(i < lit ? C.paper : C.grey)
+            c.fill(CGRect(x: 127 + CGFloat(i) * 14, y: -13 + bob, width: 7, height: 7))
+        }
+    }
+
+    /// Little clones hopping on the spot, one per running subagent.
+    private static func drawMinis(_ c: CGContext, _ t: Double, count: Int) {
+        for i in 0..<count {
+            let h = CGFloat(max(0, sin(t * 2 * .pi / 0.9 + Double(i) * 1.7))) * 12
+            let x = 118 + CGFloat(i) * 29
+            let top = G.ground - 25 - h
+            c.setFillColor(C.clay)
+            c.fill(CGRect(x: x, y: top, width: 22, height: 17))                   // body
+            c.fill(CGRect(x: x, y: top + 17, width: 5, height: 8))                 // legs
+            c.fill(CGRect(x: x + 17, y: top + 17, width: 5, height: 8))
+            c.setFillColor(C.eye)
+            c.fill(CGRect(x: x + 4, y: top + 4, width: 4, height: 5))
+            c.fill(CGRect(x: x + 14, y: top + 4, width: 4, height: 5))
+        }
+    }
+
+    /// Paper squares flying into the body and shrinking: the conversation being squeezed down.
+    private static func drawPapers(_ c: CGContext, _ t: Double) {
+        for j in 0..<4 {
+            let ph = fmod(t / 1.1 + Double(j) / 4, 1)
+            let size = CGFloat(16 - 11 * ph)
+            let x = 150 - CGFloat(42 * ph) - size / 2
+            let y = 28 + CGFloat(j % 2 == 0 ? 10 : -14) + CGFloat(8 * ph) - size / 2
+            c.setFillColor(C.paper.copy(alpha: CGFloat(1 - 0.4 * ph)) ?? C.paper)
+            c.fill(CGRect(x: x, y: y, width: size, height: size))
+        }
+    }
+
+    private static let zGlyph = ["#####", "...#.", "..#..", ".#...", "#####"]
+    private static func drawZzz(_ c: CGContext, _ t: Double) {
+        for k in 0..<3 {
+            let ph = fmod(t / 3.6 + Double(k) / 3, 1)
+            let px = CGFloat(2.4 + 2.0 * ph)
+            let x = 104 + CGFloat(20 * ph) + CGFloat(k) * 2
+            let y = 8 - CGFloat(28 * ph)
+            c.setFillColor(C.paper.copy(alpha: CGFloat(sin(ph * .pi))) ?? C.paper)
+            var rects: [CGRect] = []
+            for (r, row) in zGlyph.enumerated() {
+                for (col, ch) in row.enumerated() where ch == "#" {
+                    rects.append(CGRect(x: x + CGFloat(col) * px, y: y + CGFloat(r) * px, width: px, height: px))
+                }
+            }
+            c.beginPath(); c.addRects(rects); c.fillPath()
+        }
+    }
+
+    private static func drawSweat(_ c: CGContext, _ t: Double) {
+        let ph = fmod(t / 1.6, 1)
+        let y = 2 + CGFloat(26 * ph * ph)
+        c.setFillColor(C.blue.copy(alpha: CGFloat(1 - 0.7 * ph)) ?? C.blue)
+        c.fill(CGRect(x: 100, y: y, width: 7, height: 7))
+        c.fill(CGRect(x: 102, y: y - 5, width: 3, height: 5))
+    }
+
+    /// Plan usage as a battery that is nearly empty (red, blinking when almost gone).
+    private static func drawBattery(_ c: CGContext, _ t: Double, level: Double) {
+        let left = clamp01(1 - level / 100)
+        let x: CGFloat = 114, y: CGFloat = -20, w: CGFloat = 44, h: CGFloat = 20
+        c.setFillColor(C.grey)
+        c.fill(CGRect(x: x, y: y, width: w, height: h))
+        c.fill(CGRect(x: x + w, y: y + 6, width: 4, height: 8))
+        c.setFillColor(rgb(0x000000))
+        c.fill(CGRect(x: x + 3, y: y + 3, width: w - 6, height: h - 6))
+        let blinkOff = level >= 97 && Int(t * 2) % 2 == 1
+        if !blinkOff {
+            c.setFillColor(C.red)
+            c.fill(CGRect(x: x + 3, y: y + 3, width: max(3, (w - 6) * CGFloat(left)), height: h - 6))
+        }
+    }
+
     // MARK: Text
 
     static var workingTitleWidth: CGFloat = 82
+
+    /// One square per session, right-aligned: orange = working, yellow = needs you, green = done, grey = idle.
+    private static func drawDots(_ c: CGContext, _ dots: [DotKind], right: CGFloat, bounds: CGRect) -> CGFloat {
+        let shown = Array(dots.prefix(8))
+        let size: CGFloat = 6, gap: CGFloat = 3
+        let total = CGFloat(shown.count) * size + CGFloat(shown.count - 1) * gap
+        var x = right - total
+        let y = bounds.midY - size / 2
+        for d in shown {
+            c.setFillColor(d == .working ? C.clay : d == .waiting ? C.gold : d == .done ? C.green : C.grey)
+            c.fill(CGRect(x: x, y: y, width: size, height: size))
+            x += size + gap
+        }
+        return total
+    }
 
     private static func drawText(_ sc: Scene, x: CGFloat, maxX: CGFloat, bounds: CGRect) {
         let title = NSAttributedString(string: sc.title, attributes: [
@@ -763,7 +1096,7 @@ enum Renderer {
         title.draw(at: NSPoint(x: x, y: y))
         // While working, the subtitle sits after a fixed column (wide enough for the longest
         // spinner verb plus "..."), so it doesn't jump as the words and dots change.
-        let titleCol = sc.mood == .working ? workingTitleWidth : title.size().width
+        let titleCol = sc.mood.dotted ? workingTitleWidth : title.size().width
         let subX = x + titleCol + 10
         sub.draw(with: NSRect(x: subX, y: y + (th - sub.size().height) / 2 + 0.5, width: max(0, maxX - subX), height: sub.size().height),
                  options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
