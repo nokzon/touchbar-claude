@@ -9,6 +9,7 @@ struct SessionDetails: Equatable {
     var lastReply: Date?
     var project = ""
     var branch = ""
+    var turn = ""             // how long the current (or last) turn has run
 
     var modelName: String { Self.prettyModel(model) }
 
@@ -92,6 +93,7 @@ struct Limits {
     var fiveHour: Double?, fiveReset: Double?
     var week: Double?, weekReset: Double?
     var contextLimit: Int?
+    var cost: Double?         // session cost in USD, as reported by the status line
 
     static func read(sessionId: String, details d: SessionDetails, now: Date = Date(),
                      dir: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar/status")) -> Limits? {
@@ -102,6 +104,7 @@ struct Limits {
               let data = try? Data(contentsOf: url),
               let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         var l = Limits()
+        l.cost = ((o["cost"] as? [String: Any])?["total_cost_usd"] as? NSNumber)?.doubleValue
         if let w = o["context_window"] as? [String: Any], !(w["current_usage"] is NSNull),
            let id = (o["model"] as? [String: Any])?["id"] as? String,
            SessionDetails.baseModel(id) == SessionDetails.baseModel(d.model) {
@@ -171,13 +174,16 @@ enum DetailsRenderer {
         if let used = l?.fiveHour, let reset = l?.fiveReset { limit("5 HOURS", used, reset, joined: false) }
         if let used = l?.week, let reset = l?.weekReset { limit("WEEK", used, reset, joined: l?.fiveHour != nil) }
         if !d.project.isEmpty { chip("PROJECT", d.project + (d.branch.isEmpty ? "" : " (\(d.branch))")) }
+        // Extras go last: they are the first to be dropped when the bar is full.
+        if !d.turn.isEmpty { chip("TURN", d.turn) }
+        if let cost = l?.cost, cost > 0 { chip("COST", cost < 10 ? String(format: "$%.2f", cost) : String(format: "$%.0f", cost)) }
     }
 
     private static func width(_ s: String, _ f: NSFont) -> CGFloat {
         NSAttributedString(string: s, attributes: [.font: f]).size().width
     }
 
-    private static func resetIn(_ epoch: Double) -> String {
+    static func resetIn(_ epoch: Double) -> String {
         let m = Int(max(0, epoch - Date().timeIntervalSince1970) / 60)
         if m >= 24 * 60 { return "\(m / 1440)d\(m % 1440 / 60)h" }
         return m >= 60 ? "\(m / 60)h\(m % 60)m" : "\(m)m"
