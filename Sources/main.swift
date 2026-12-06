@@ -293,7 +293,7 @@ final class StatusModel {
     // MARK: Details (shown when you tap the mascot)
 
     private let reader = TranscriptReader()
-    private var detailCache: (at: Double, details: SessionDetails?, limits: Limits?)?
+    private var detailCache: (at: Double, sid: String?, details: SessionDetails?, limits: Limits?)?
 
     /// The session the bar is currently about: the one driving the mood, else the most recent.
     var focusSession: Session? {
@@ -309,18 +309,22 @@ final class StatusModel {
 
     func detailInfo() -> (SessionDetails?, Limits?) {
         let now = CACurrentMediaTime()
-        if let c = detailCache, now - c.at < 1 { return (c.details, c.limits) }
+        let sid = focusSession?.id
+        if let c = detailCache, now - c.at < 1, c.sid == sid { return (c.details, c.limits) }
         var d: SessionDetails?
-        let sid = (liveSession ?? focusSession)?.id
         if let sid {
             let meta = Self.dir.deletingLastPathComponent().appendingPathComponent("meta/\(sid)")
-            if let lines = try? String(contentsOf: meta, encoding: .utf8).split(separator: "\n").map(String.init),
-               let path = lines.first {
-                d = reader.details(transcript: path, cwd: lines.count > 1 ? lines[1] : "")
+            if let lines = (try? String(contentsOf: meta, encoding: .utf8))?.components(separatedBy: "\n"), lines.count > 1 {
+                var info = reader.details(transcript: lines[0]) ?? SessionDetails()
+                // Lines 5-6 come from the hook; a session last seen by an older hook only has its folder.
+                info.project = lines.count > 5 ? lines[4] : (lines[1] as NSString).lastPathComponent
+                info.branch = lines.count > 5 ? lines[5] : ""
+                d = info
             }
         }
-        let l = Limits.read(sessionId: sid)
-        detailCache = (now, d, l)
+        var l: Limits?
+        if let sid, let d { l = Limits.read(sessionId: sid, details: d) }
+        detailCache = (now, sid, d, l)
         return (d, l)
     }
 
@@ -628,7 +632,7 @@ final class MascotView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    static let fullWidth: CGFloat = 540
+    static let fullWidth: CGFloat = 660
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize { NSSize(width: compact ? 46 : Self.fullWidth, height: 30) }
 

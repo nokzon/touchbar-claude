@@ -41,7 +41,18 @@ if [ -n "$transcript" ] && [ "$state" != "end" ]; then
     done
     chain=${chain# }
   fi
-  printf '%s\n%s\n%s\n%s\n' "$transcript" "$cwd" "$app" "$chain" > "$meta/$sid"
+  # Lines 5-6: project and git branch. Read here because this runs inside Terminal or Claude, which
+  # already have access to the folder; the app reading it could bring up a macOS permission prompt.
+  project=${cwd##*/}; branch=""
+  if [ -n "$cwd" ]; then
+    { read -r top; read -r common; read -r ref; } <<GIT
+$(unset GIT_DIR GIT_WORK_TREE; git -C "$cwd" rev-parse --show-toplevel --git-common-dir --symbolic-full-name HEAD 2>/dev/null)
+GIT
+    case "$top" in /*) project=${top##*/} ;; esac
+    case "$common" in /*/.git) common=${common%/.git}; project=${common##*/} ;; esac   # worktree: name the main repository
+    case "$ref" in refs/heads/*) branch=${ref#refs/heads/} ;; esac                     # otherwise not on a branch
+  fi
+  printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$transcript" "$cwd" "$app" "$chain" "$project" "$branch" > "$meta/$sid"
 fi
 
 if [ "$state" = "end" ]; then

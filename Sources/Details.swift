@@ -1,38 +1,41 @@
 import Cocoa
 
 /// What we know about one Claude Code session, read from its transcript (.jsonl).
-struct SessionDetails {
-    var model = ""            // e.g. "claude-opus-5-5"
-    var effort = ""           // e.g. "medium"
-    var contextTokens = 0     // tokens in the context window on the latest request
-    var outputTokens = 0      // total tokens Claude has written this session
-    var prompts = 0           // messages you sent
-    var startedAt: Date?
+/// Anything that isn't known for sure stays empty, and the details view hides it.
+struct SessionDetails: Equatable {
+    var model = ""            // e.g. "claude-opus-5-5", from the latest reply
+    var effort = ""           // e.g. "medium", from the latest reply
+    var contextTokens = 0     // tokens in the context window as of the latest reply
+    var lastReply: Date?
     var project = ""
     var branch = ""
 
     var modelName: String { Self.prettyModel(model) }
 
-    /// Context window size: 1M models are marked "[1m]"; otherwise assume 200k unless usage proves bigger.
-    var contextLimit: Int {
-        if model.contains("[1m]") || contextTokens > 200_000 { return 1_000_000 }
-        return 200_000
+    /// The model id without its "[1m]" marker or release date ("-20251001", or "@20251001" on Vertex).
+    static func baseModel(_ id: String) -> String {
+        id.replacingOccurrences(of: "[1m]", with: "")
+            .replacingOccurrences(of: "[-@][0-9]{8}$", with: "", options: .regularExpression)
     }
 
     static func prettyModel(_ id: String) -> String {
-        guard !id.isEmpty else { return "—" }
-        var s = id.replacingOccurrences(of: "[1m]", with: "")
-        if s.hasPrefix("claude-") { s.removeFirst(7) }
-        let parts = s.split(separator: "-").map(String.init)
-        guard let family = parts.first else { return id }
-        let version = parts.dropFirst().prefix { $0.allSatisfy(\.isNumber) && $0.count <= 2 }.joined(separator: ".")
+        guard id.hasPrefix("claude-") else { return id }
+        // The family may come before or after the version: claude-opus-5-5, claude-3-5-sonnet.
+        let parts = baseModel(id).dropFirst(7).split(separator: "-").map(String.init)
+        let isNumber = { (p: String) in p.allSatisfy { $0.isNumber || $0 == "." } }
+        guard let family = parts.first(where: { !isNumber($0) }) else { return id }
+        let version = parts.filter { isNumber($0) && $0.count <= 3 }.joined(separator: ".")
         return family.prefix(1).uppercased() + family.dropFirst() + (version.isEmpty ? "" : " " + version)
     }
 }
 
 /// Reads transcripts incrementally (only the bytes appended since the last read).
 final class TranscriptReader {
-    private struct Cache { var offset: UInt64; var details: SessionDetails; var tail: Data }
+    private struct Cache {
+        var offset: UInt64 = 0
+        var details = SessionDetails()
+        var tail = Data()
+    }
     private var cache: [String: Cache] = [:]
     private let iso: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
@@ -40,84 +43,80 @@ final class TranscriptReader {
         return f
     }()
 
-    func details(transcript path: String, cwd: String) -> SessionDetails? {
+    /// nil until the session's first message, when its transcript is created.
+    func details(transcript path: String) -> SessionDetails? {
         guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? fh.close() }
-        var c = cache[path] ?? Cache(offset: 0, details: SessionDetails(), tail: Data())
+        var c = cache[path] ?? Cache()
         let size = (try? fh.seekToEnd()) ?? 0
-        if size < c.offset { c = Cache(offset: 0, details: SessionDetails(), tail: Data()) } // file was rewritten
+        if size < c.offset { c = Cache() }   // file was rewritten
         if size > c.offset {
             try? fh.seek(toOffset: c.offset)
-            let chunk = c.tail + (fh.readDataToEndOfFile())
-            c.offset = size
-            var lines = chunk.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false)
+            let new = fh.readDataToEndOfFile()
+            c.offset += UInt64(new.count)
+            var lines = (c.tail + new).split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false)
             c.tail = Data(lines.removeLast())   // keep any half-written last line for next time
-            for line in lines where !line.isEmpty { apply(Data(line), to: &c.details) }
+            for line in lines where !line.isEmpty { apply(Data(line), to: &c) }
         }
-        if !cwd.isEmpty { c.details.project = (cwd as NSString).lastPathComponent }
         cache[path] = c
         return c.details
     }
 
-    private func apply(_ line: Data, to d: inout SessionDetails) {
+    private func apply(_ line: Data, to c: inout Cache) {
         guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
-        let type = obj["type"] as? String
-        if d.startedAt == nil, let ts = obj["timestamp"] as? String { d.startedAt = iso.date(from: ts) }
-        if let b = obj["gitBranch"] as? String, !b.isEmpty, b != "HEAD" { d.branch = b }
         if (obj["isSidechain"] as? Bool) == true { return }   // subagent traffic: not the main context
-        if type == "user", let msg = obj["message"] as? [String: Any] {
-            // Count real prompts, not tool results (those are also "user" messages).
-            if msg["content"] is String { d.prompts += 1 }
-            else if let arr = msg["content"] as? [[String: Any]], arr.contains(where: { $0["type"] as? String == "text" }) { d.prompts += 1 }
-        }
-        guard type == "assistant", let msg = obj["message"] as? [String: Any] else { return }
-        if let m = msg["model"] as? String, m.hasPrefix("claude") { d.model = m }
-        if let e = obj["effort"] as? String { d.effort = e }
-        if let u = msg["usage"] as? [String: Any] {
-            let n = { (k: String) in (u[k] as? Int) ?? 0 }
-            let ctx = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens")
-            if ctx > 0 { d.contextTokens = ctx }
-            d.outputTokens += n("output_tokens")
-        }
+        if obj["subtype"] as? String == "compact_boundary" { c.details.contextTokens = 0 }   // unknown until the next reply
+        guard obj["type"] as? String == "assistant", let msg = obj["message"] as? [String: Any],
+              let model = msg["model"] as? String, model != "<synthetic>" else { return }   // synthetic: error notices, not replies
+        let u = msg["usage"] as? [String: Any] ?? [:]
+        let n = { (k: String) in (u[k] as? Int) ?? 0 }
+        c.details.model = model
+        c.details.effort = obj["effort"] as? String ?? ""
+        c.details.lastReply = (obj["timestamp"] as? String).flatMap(iso.date)
+        let ctx = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens")
+        if ctx > 0 { c.details.contextTokens = ctx }
     }
 }
 
 func compactTokens(_ n: Int) -> String {
-    if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
+    if n >= 1_000_000 { return String(format: n % 1_000_000 == 0 ? "%.0fM" : "%.1fM", Double(n) / 1_000_000) }
     if n >= 1000 { return "\(Int((Double(n) / 1000).rounded()))k" }
     return "\(n)"
 }
 
-/// Account-wide plan usage + per-session cost, captured by the Touchbar Claude status line.
+/// Plan usage and context limit for one session, captured by the Touchbar Claude status line.
+/// Only Claude Code in Terminal runs a status line, so other sessions have none of this.
 struct Limits {
+    static let freshFor: Double = 5 * 60   // plan usage is account-wide, so it goes out of date while you work elsewhere
+
     var fiveHour: Double?, fiveReset: Double?
     var week: Double?, weekReset: Double?
-    var cost: Double?
-    var context: Double?          // how full this session's context window is, 0...100
+    var contextLimit: Int?
 
-    static func read(sessionId: String?) -> Limits? {
-        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar/status")
-        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        let jsons = files.filter { $0.pathExtension == "json" }
-        func load(_ u: URL) -> [String: Any]? {
-            guard let d = try? Data(contentsOf: u) else { return nil }
-            return try? JSONSerialization.jsonObject(with: d) as? [String: Any]
-        }
-        func mtime(_ u: URL) -> Date { (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast }
+    static func read(sessionId: String, details d: SessionDetails, now: Date = Date(),
+                     dir: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar/status")) -> Limits? {
+        let url = dir.appendingPathComponent("\(sessionId).json")
+        guard let reply = d.lastReply,
+              let saved = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
+              saved > reply.addingTimeInterval(-10),   // else left over from before the session moved elsewhere
+              let data = try? Data(contentsOf: url),
+              let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         var l = Limits()
-        // Plan limits are per account, so the newest file wins.
-        if let newest = jsons.max(by: { mtime($0) < mtime($1) }), let o = load(newest),
-           let rl = o["rate_limits"] as? [String: Any] {
-            let five = rl["five_hour"] as? [String: Any], week = rl["seven_day"] as? [String: Any]
-            l.fiveHour = (five?["used_percentage"] as? NSNumber)?.doubleValue
-            l.fiveReset = (five?["resets_at"] as? NSNumber)?.doubleValue
-            l.week = (week?["used_percentage"] as? NSNumber)?.doubleValue
-            l.weekReset = (week?["resets_at"] as? NSNumber)?.doubleValue
+        if let w = o["context_window"] as? [String: Any], !(w["current_usage"] is NSNull),
+           let id = (o["model"] as? [String: Any])?["id"] as? String,
+           SessionDetails.baseModel(id) == SessionDetails.baseModel(d.model) {
+            l.contextLimit = (w["context_window_size"] as? Int).flatMap { $0 > 0 ? $0 : nil }
         }
-        if let sid = sessionId, let o = load(dir.appendingPathComponent("\(sid).json")) {
-            let cost = o["cost"] as? [String: Any], window = o["context_window"] as? [String: Any]
-            l.cost = (cost?["total_cost_usd"] as? NSNumber)?.doubleValue
-            l.context = (window?["used_percentage"] as? NSNumber)?.doubleValue
+        // Replies bring new numbers, so they must be saved after the latest one. The file is also rewritten
+        // without new numbers, so their age counts from that reply.
+        if saved >= reply, now.timeIntervalSince(reply) <= freshFor, let rl = o["rate_limits"] as? [String: Any] {
+            func window(_ key: String) -> (Double, Double)? {
+                guard let w = rl[key] as? [String: Any], let used = (w["used_percentage"] as? NSNumber)?.doubleValue,
+                      let reset = (w["resets_at"] as? NSNumber)?.doubleValue, reset > now.timeIntervalSince1970 else { return nil }
+                return (used, reset)
+            }
+            if let (used, reset) = window("five_hour") { l.fiveHour = used; l.fiveReset = reset }
+            if let (used, reset) = window("seven_day") { l.week = used; l.weekReset = reset }
         }
         return l
     }
@@ -179,61 +178,59 @@ enum DetailsRenderer {
 
     static func draw(_ c: CGContext, bounds: CGRect, details d: SessionDetails?, limits l: Limits?) {
         var x = bounds.minX + 54
-        guard let d else {
-            text("No Claude Code session yet", NSFont.systemFont(ofSize: 12), .init(white: 1, alpha: 0.6),
+        guard let d, d != SessionDetails() else {
+            text("No details for this session yet", NSFont.systemFont(ofSize: 12), .init(white: 1, alpha: 0.6),
                  at: NSPoint(x: x, y: bounds.midY - 8))
             return
         }
-        func chip(_ label: String, width: CGFloat, value: (CGFloat) -> Void) {
-            text(label, labelFont, NSColor(white: 1, alpha: 0.45), at: NSPoint(x: x, y: bounds.minY + 1))
-            value(x)
-            c.setFillColor(CGColor(gray: 1, alpha: 0.15))
-            c.fill(CGRect(x: x + width - 8, y: bounds.minY + 5, width: 1, height: bounds.height - 10))
-            x += width
-        }
-        let vy = bounds.minY + 13
-
-        chip(d.effort.isEmpty ? "MODEL ▾" : "MODEL · \(d.effort.uppercased()) ▾", width: 108) { x in
-            text(d.modelName, valueFont, .white, at: NSPoint(x: x, y: vy))
-        }
-
-        chip("CONTEXT", width: 116) { x in
-            let pct = Double(d.contextTokens) / Double(d.contextLimit)
-            gauge(c, x: x, y: vy + 5, pct: pct)
-            text("\(compactTokens(d.contextTokens))/\(compactTokens(d.contextLimit))", valueFont, .white,
-                 at: NSPoint(x: x + 38, y: vy))
-        }
-
-        if let l, let five = l.fiveHour {
-            chip("PLAN USAGE (5H · WEEK)", width: 172) { x in
-                gauge(c, x: x, y: vy + 5, pct: five / 100)
-                var s = "\(Int(five.rounded()))%"
-                if let r = l.fiveReset { s += " ↻" + resetIn(r) }
-                if let w = l.week { s += " · \(Int(w.rounded()))%" }
-                text(s, valueFont, .white, at: NSPoint(x: x + 38, y: vy))
+        var first = true
+        func chip(_ label: String, _ value: String, gauge pct: Double? = nil, gaugeWidth: CGFloat = 32,
+                  joined: Bool = false, maxWidth: CGFloat = .greatestFiniteMagnitude) {
+            let room = min(maxWidth, bounds.maxX - 4 - x - (first ? 0 : joined ? 14 : 17))
+            guard room > (pct == nil ? 24 : gaugeWidth + 6 + width(value, valueFont)) else { return }
+            if joined && !first {   // same group as the previous one: no divider
+                x += 14
+            } else if !first {
+                c.setFillColor(CGColor(gray: 1, alpha: 0.15))
+                c.fill(CGRect(x: x + 8, y: bounds.minY + 5, width: 1, height: bounds.height - 10))
+                x += 17
             }
-        } else {
-            chip("WRITTEN", width: 92) { x in
-                var s = compactTokens(d.outputTokens) + " tok"
-                if let cost = l?.cost { s = String(format: "$%.2f", cost) }
-                text(s, valueFont, .white, at: NSPoint(x: x, y: vy))
+            first = false
+            let vx = x + (pct == nil ? 0 : gaugeWidth + 6)
+            text(label, labelFont, NSColor(white: 1, alpha: 0.45), at: NSPoint(x: x, y: bounds.minY + 1), maxWidth: room)
+            if let pct { gauge(c, x: x, y: bounds.minY + 18, pct: pct, width: gaugeWidth) }
+            text(value, valueFont, .white, at: NSPoint(x: vx, y: bounds.minY + 13), maxWidth: room - (vx - x))
+            x += min(room, ceil(max(width(label, labelFont), vx - x + width(value, valueFont))))
+        }
+
+        if !d.model.isEmpty { chip(d.effort.isEmpty ? "MODEL" : "MODEL · \(d.effort.uppercased())", d.modelName, maxWidth: 110) }
+        if d.contextTokens > 0 {
+            if let limit = l?.contextLimit {
+                chip("CONTEXT", "\(compactTokens(d.contextTokens))/\(compactTokens(limit))",
+                     gauge: Double(d.contextTokens) / Double(limit))
+            } else {
+                chip("CONTEXT", compactTokens(d.contextTokens))
             }
         }
-
-        chip("SESSION", width: bounds.maxX - x) { x in
-            var parts: [String] = []
-            if !d.project.isEmpty { parts.append(d.project + (d.branch.isEmpty ? "" : " (\(d.branch))")) }
-            if let s = d.startedAt {
-                let m = Int(Date().timeIntervalSince(s) / 60)
-                parts.append(m >= 60 ? "\(m / 60)h\(m % 60)m" : "\(m)m")
-            }
-            text(parts.joined(separator: " · "), valueFont, .white, at: NSPoint(x: x, y: vy), maxWidth: bounds.maxX - x - 4)
+        // Plan limits: one group, each a progress bar with its label and reset time on top.
+        func limit(_ name: String, _ used: Double, _ reset: Double, joined: Bool) {
+            let label = "\(name) ↻\(resetIn(reset))", value = "\(Int(used.rounded()))%"
+            let bar = max(44, ceil(width(label, labelFont) - width(value, valueFont)) - 6)
+            chip(label, value, gauge: used / 100, gaugeWidth: bar, joined: joined)
         }
+        if let used = l?.fiveHour, let reset = l?.fiveReset { limit("5 HOURS", used, reset, joined: false) }
+        if let used = l?.week, let reset = l?.weekReset { limit("WEEK", used, reset, joined: l?.fiveHour != nil) }
+        if !d.project.isEmpty { chip("PROJECT", d.project + (d.branch.isEmpty ? "" : " (\(d.branch))")) }
     }
 
-    static func resetIn(_ epoch: Double) -> String {
-        let s = max(0, epoch - Date().timeIntervalSince1970)
-        return s >= 3600 ? "\(Int(s / 3600))h\(Int(s.truncatingRemainder(dividingBy: 3600) / 60))m" : "\(Int(s / 60))m"
+    private static func width(_ s: String, _ f: NSFont) -> CGFloat {
+        NSAttributedString(string: s, attributes: [.font: f]).size().width
+    }
+
+    private static func resetIn(_ epoch: Double) -> String {
+        let m = Int(max(0, epoch - Date().timeIntervalSince1970) / 60)
+        if m >= 24 * 60 { return "\(m / 1440)d\(m % 1440 / 60)h" }
+        return m >= 60 ? "\(m / 60)h\(m % 60)m" : "\(m)m"
     }
 
     static func gauge(_ c: CGContext, x: CGFloat, y: CGFloat, pct: Double, width w: CGFloat = 32) {
