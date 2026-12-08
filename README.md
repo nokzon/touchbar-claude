@@ -122,6 +122,7 @@ You only need to install once. After that:
 - **Start it** (for example after restarting your Mac): `open "build/Touchbar Claude.app"`
 - **After changing the code:** `./build.sh`, then quit Touchbar Claude from its menu bar icon and open it again
 - **Preview an animation:** menu bar icon → Preview animation
+- **Only show it while Claude is busy:** menu bar icon → untick Keep on Touch Bar, keep Pop up when status changes ticked. Tick Remove crab icon when done to leave nothing on the Touch Bar once it hides
 - **Stop it:** menu bar icon → Quit Touchbar Claude
 
 <br>
