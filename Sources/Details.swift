@@ -9,6 +9,10 @@ struct SessionDetails: Equatable {
     var lastReply: Date?
     var project = ""
     var branch = ""
+    var customTitle = ""      // the chat's name, set by you or by the Claude app
+    var aiTitle = ""          // the name Claude Code picked for the chat
+
+    var title: String { customTitle.isEmpty ? aiTitle : customTitle }
 
     var modelName: String { Self.prettyModel(model) }
 
@@ -35,6 +39,7 @@ final class TranscriptReader {
         var offset: UInt64 = 0
         var details = SessionDetails()
         var tail = Data()
+        var interruptedAt: Date?   // set while the latest main-thread message is an interrupt notice
     }
     private var cache: [String: Cache] = [:]
     private let iso: ISO8601DateFormatter = {
@@ -44,7 +49,12 @@ final class TranscriptReader {
     }()
 
     /// nil until the session's first message, when its transcript is created.
-    func details(transcript path: String) -> SessionDetails? {
+    func details(transcript path: String) -> SessionDetails? { read(path)?.details }
+
+    /// When the user stopped Claude with Esc, if that's the latest thing in the transcript.
+    func interruptedAt(transcript path: String) -> Date? { read(path)?.interruptedAt }
+
+    private func read(_ path: String) -> Cache? {
         guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? fh.close() }
         var c = cache[path] ?? Cache()
@@ -59,13 +69,26 @@ final class TranscriptReader {
             for line in lines where !line.isEmpty { apply(Data(line), to: &c) }
         }
         cache[path] = c
-        return c.details
+        return c
     }
 
     private func apply(_ line: Data, to c: inout Cache) {
         guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
         if (obj["isSidechain"] as? Bool) == true { return }   // subagent traffic: not the main context
         if obj["subtype"] as? String == "compact_boundary" { c.details.contextTokens = 0 }   // unknown until the next reply
+        switch obj["type"] as? String {
+        case "custom-title":
+            c.details.customTitle = obj["customTitle"] as? String ?? c.details.customTitle
+        case "ai-title":
+            c.details.aiTitle = obj["aiTitle"] as? String ?? c.details.aiTitle
+        case "assistant":
+            c.interruptedAt = nil
+        case "user" where (obj["isMeta"] as? Bool) != true:
+            let isInterrupt = Self.texts(of: obj["message"]).contains { $0.hasPrefix("[Request interrupted by user") }
+            c.interruptedAt = isInterrupt ? ((obj["timestamp"] as? String).flatMap(iso.date) ?? Date()) : nil
+        default:
+            break
+        }
         guard obj["type"] as? String == "assistant", let msg = obj["message"] as? [String: Any],
               let model = msg["model"] as? String, model != "<synthetic>" else { return }   // synthetic: error notices, not replies
         let u = msg["usage"] as? [String: Any] ?? [:]
@@ -75,6 +98,13 @@ final class TranscriptReader {
         c.details.lastReply = (obj["timestamp"] as? String).flatMap(iso.date)
         let ctx = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens")
         if ctx > 0 { c.details.contextTokens = ctx }
+    }
+
+    /// The text parts of a message: its content is either a string or a list of typed blocks.
+    private static func texts(of message: Any?) -> [String] {
+        guard let content = (message as? [String: Any])?["content"] else { return [] }
+        if let s = content as? String { return [s] }
+        return (content as? [[String: Any]] ?? []).compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
     }
 }
 
@@ -94,7 +124,7 @@ struct Limits {
     var contextLimit: Int?
 
     static func read(sessionId: String, details d: SessionDetails, now: Date = Date(),
-                     dir: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar/status")) -> Limits? {
+                     dir: URL = StatusModel.base.appendingPathComponent("status")) -> Limits? {
         let url = dir.appendingPathComponent("\(sessionId).json")
         guard let reply = d.lastReply,
               let saved = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
@@ -153,6 +183,7 @@ enum DetailsRenderer {
             x += min(room, ceil(max(width(label, labelFont), vx - x + width(value, valueFont))))
         }
 
+        if !d.title.isEmpty { chip("CHAT", d.title, maxWidth: 120) }
         if !d.model.isEmpty { chip(d.effort.isEmpty ? "MODEL" : "MODEL · \(d.effort.uppercased())", d.modelName, maxWidth: 110) }
         if d.contextTokens > 0 {
             if let limit = l?.contextLimit {
@@ -170,7 +201,7 @@ enum DetailsRenderer {
         }
         if let used = l?.fiveHour, let reset = l?.fiveReset { limit("5 HOURS", used, reset, joined: false) }
         if let used = l?.week, let reset = l?.weekReset { limit("WEEK", used, reset, joined: l?.fiveHour != nil) }
-        if !d.project.isEmpty { chip("PROJECT", d.project + (d.branch.isEmpty ? "" : " (\(d.branch))")) }
+        if !d.project.isEmpty { chip("PROJECT", d.project + (d.branch.isEmpty ? "" : " (\(d.branch))"), maxWidth: 130) }
     }
 
     private static func width(_ s: String, _ f: NSFont) -> CGFloat {
