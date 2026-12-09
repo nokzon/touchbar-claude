@@ -1,7 +1,7 @@
 #!/bin/sh
 # Touchbar Claude hook: records what each Claude Code session is doing.
-# Usage (from Claude Code hooks): claudebar-hook.sh idle|working|waiting|done|end
-# Writes ~/.claude/claudebar/sessions/<session_id> as: state since workStart updated tool
+# Usage: idle|working|thinking|compacting|compactend|interrupted|waiting|nudge|oops|denied|done|broken|end
+# Writes ~/.claude/claudebar/sessions/<session_id> as: state since workStart updated tool agents ("-" = no tool)
 # Must stay silent on stdout (UserPromptSubmit output would be added to the prompt).
 
 state="$1"
@@ -60,23 +60,67 @@ if [ "$state" = "end" ]; then
   exit 0
 fi
 
-now=$(date +%s)
-pstate=""; psince=$now; pwork=$now
-if [ -f "$f" ]; then
-  read -r pstate psince pwork _rest < "$f"
+# SessionStart(source=compact) fires after a compaction, often mid-turn: PostCompact already handles that.
+if [ "$state" = "idle" ]; then
+  src=$(field source); [ "$src" = "compact" ] && exit 0
 fi
+
+now=$(date +%s)
+pstate=""; psince=$now; pwork=$now; pupd=""; ptool=""; pagents=0
+if [ -f "$f" ]; then
+  read -r pstate psince pwork pupd ptool pagents _rest < "$f"
+fi
+case "$pagents" in ''|*[!0-9]*) pagents=0 ;; esac
+busy() { case "$1" in working|thinking|compacting|waiting|oops|denied) return 0 ;; esac; return 1; }
+
+# What kind of shell command is it? Lets the Touch Bar tell testing, installing and shipping apart.
+if { [ "$state" = "working" ] || [ "$state" = "thinking" ]; } && [ "$tool" = "Bash" ]; then
+  cmd=$(field tool_input.command | tr 'A-Z' 'a-z' | tr -d '\n' | cut -c1-400)
+  case "$cmd" in *"Could not extract"*) cmd="" ;; esac
+  if   printf '%s' "$cmd" | grep -Eq 'git (commit|push)|gh (pr|release) |npm publish|docker push|(vercel|netlify|wrangler|fly|firebase|railway|heroku).* deploy|(vercel|netlify) .*--prod|kubectl apply|terraform apply'; then tool=Bash.ship
+  elif printf '%s' "$cmd" | grep -Eq '(^|[ ;&|])(pytest|vitest|jest|mocha|rspec|phpunit)|(npm|yarn|pnpm|bun)( run)? test|(go|cargo|swift|dotnet|mvn|gradle) test|playwright test|xcodebuild test'; then tool=Bash.test
+  elif printf '%s' "$cmd" | grep -Eq '(npm|yarn|pnpm|bun) (install|add|ci|i )|npm i$|pip3? install|brew install|cargo (add|install)|bundle install|poetry (add|install)|apt(-get)? install|go (get|install)|gem install'; then tool=Bash.install
+  elif printf '%s' "$cmd" | grep -Eq '(^|[ ;&|])(curl|wget|http|ssh|scp|ping)( |$)'; then tool=Bash.web
+  elif printf '%s' "$cmd" | grep -Eq 'build|(^|[ ;&|])(make|tsc|swiftc|webpack|vite|esbuild|cargo run|xcodebuild)( |$)'; then tool=Bash.build
+  fi
+fi
+# Claude asking you a question is "needs you", just like a permission prompt.
+if [ "$state" = "working" ] && [ "$tool" = "AskUserQuestion" ]; then state=waiting; fi
+
+# After a compaction: a manual /compact ends with no Stop hook, an automatic one is still mid-turn.
+if [ "$state" = "compactend" ]; then
+  trig=$(field trigger); case "$trig" in *"Could not extract"*) trig="" ;; esac
+  if [ "$trig" = "manual" ]; then state=idle; tool=compact; else state=thinking; fi
+fi
+# The user pressed Esc: no Stop hook follows, so this is the end of the turn.
+if [ "$state" = "interrupted" ]; then state=idle; tool=interrupt; fi
+
+# Subagents running right now: +1 when a Task/Agent tool starts, -1 when it finishes.
+agents=$pagents
+case "$tool" in
+  Task|Agent)
+    if [ "$state" = "working" ]; then agents=$((pagents + 1))
+    elif [ "$state" = "thinking" ] && [ "$pagents" -gt 0 ]; then agents=$((pagents - 1)); fi ;;
+esac
+# A new prompt (working, no tool) or the end of a turn starts from zero.
+case "$state" in done|idle|broken|nudge) agents=0 ;; esac
+if [ "$state" = "working" ] && [ -z "$tool" ]; then agents=0; fi
 
 since=$now; work=$now
 case "$state" in
   working)
-    if [ "$pstate" = "working" ] || [ "$pstate" = "waiting" ]; then work=$pwork; fi
+    if busy "$pstate"; then work=$pwork; fi
     [ "$pstate" = "working" ] && since=$psince
     ;;
-  waiting|done)
-    if [ "$pstate" = "working" ] || [ "$pstate" = "waiting" ]; then work=$pwork; fi
+  thinking|compacting|waiting|oops|denied|done|broken)
+    if busy "$pstate"; then work=$pwork; fi
     [ "$pstate" = "$state" ] && since=$psince
+    ;;
+  nudge)   # "Claude is waiting for you" must not wipe the timing of the turn that just finished
+    work=$pwork
+    [ "$pstate" = "nudge" ] && since=$psince
     ;;
 esac
 
-printf '%s %s %s %s %s\n' "$state" "$since" "$work" "$now" "$tool" > "$f.tmp" && mv -f "$f.tmp" "$f"
+printf '%s %s %s %s %s %s\n' "$state" "$since" "$work" "$now" "${tool:--}" "$agents" > "$f.tmp" && mv -f "$f.tmp" "$f"
 exit 0

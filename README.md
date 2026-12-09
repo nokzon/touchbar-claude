@@ -35,6 +35,23 @@ A little Claude guy on your MacBook Touch Bar that shows what Claude Code is doi
 <br>
 <br>
 
+## More moods
+
+| Mood | When |
+|---|---|
+| Reading / Searching / Surfing / Typing | Read / Grep, Glob / web tools and browser MCPs / shell commands |
+| Testing / Installing / Shipping | test runners / package installs / `git push`, deploys |
+| Planning / Studying / Plugging in | todo + plan tools / skills / MCP tools |
+| Thinking / Delegating / Compacting | between tools / subagents running / `/compact` |
+| Juggling / Still going | several sessions working / a turn over 10 minutes |
+| Oops / Denied / Hit a snag | a tool failed / permission denied / API error |
+| Done, Thumbs up, Victory | normal / under 15 s / over 10 min turn finished |
+| Your turn, Hello, See you | Claude is waiting for you / session start / end |
+| Sleeping, Running low, Stuffed | idle 10 min / plan usage high / context nearly full |
+| Vibing, Fishing, Coffee, Stargazing | idle hobbies |
+
+Menu bar icon: **Preview animation** (every mood), **Costume** (Santa / party / witch hat, automatic by date), **Sound alerts**.
+
 ## Tap and hold (｡- .•)
 
 - **Tap** the mascot to jump back to your Claude session.

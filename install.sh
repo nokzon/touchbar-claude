@@ -89,18 +89,27 @@ wanted = [
     ("SessionStart", None, "idle"),
     ("UserPromptSubmit", None, "working"),
     ("PreToolUse", "*", "working"),
-    ("PostToolUse", "*", "working"),
-    ("Notification", "permission_prompt", "waiting"),
+    ("PostToolUse", "*", "thinking"),        # a tool finished: Claude is thinking about what comes next
+    ("PostToolUseFailure", "*", "oops"),     # a tool failed
+    ("PermissionDenied", None, "denied"),
+    ("Notification", "permission_prompt|elicitation_dialog", "waiting"),
+    ("Notification", "idle_prompt", "nudge"),  # Claude has been waiting for you for a while
+    ("PreCompact", None, "compacting"),
+    ("PostCompact", None, "compactend"),
     ("Stop", None, "done"),
+    ("StopFailure", None, "broken"),         # the turn ended on an API error
+    ("Interrupt", None, "interrupted"),      # Esc: the turn ends with no Stop hook
     ("SessionEnd", None, "end"),
 ]
 hooks = s.setdefault("hooks", {})
+# Drop our old entries everywhere first, so several entries for one event do not wipe each other.
+for ev in list(hooks):
+    hooks[ev] = [g for g in hooks[ev] if not any("claudebar-hook" in h.get("command", "") for h in g.get("hooks", []))]
+    if not hooks[ev]: del hooks[ev]
 for ev, matcher, st in wanted:
-    groups = [g for g in hooks.get(ev, []) if not any("claudebar-hook" in h.get("command", "") for h in g.get("hooks", []))]
     g = {"hooks": [{"type": "command", "command": cmd(st), "timeout": 5}]}
     if matcher: g = {"matcher": matcher, **g}
-    groups.append(g)
-    hooks[ev] = groups
+    hooks.setdefault(ev, []).append(g)
 # Status line: only claim it if you don't already have one (it prints nothing).
 if "statusLine" not in s:
     s["statusLine"] = {"type": "command", "command": '"$HOME/.claude/claudebar/claudebar-statusline.sh"'}
