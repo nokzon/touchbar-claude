@@ -32,6 +32,14 @@ enum PrivateTouchBar {
         unsafeBitCast(method_getImplementation(m), to: F.self)(NSTouchBar.self, sel, bar, trayId.rawValue as NSString)
     }
 
+    /// Closes the bar outright, without collapsing it into its Control Strip button.
+    static func dismiss(_ bar: NSTouchBar) {
+        let sel = NSSelectorFromString("dismissSystemModalTouchBar:")
+        guard let m = class_getClassMethod(NSTouchBar.self, sel) else { return }
+        typealias F = @convention(c) (AnyClass, Selector, NSTouchBar) -> Void
+        unsafeBitCast(method_getImplementation(m), to: F.self)(NSTouchBar.self, sel, bar)
+    }
+
     static func minimize(_ bar: NSTouchBar) {
         let sel = NSSelectorFromString("minimizeSystemModalTouchBar:")
         guard let m = class_getClassMethod(NSTouchBar.self, sel) else { return }
@@ -363,11 +371,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         let on = Self.screenshotOnScreen()
         if on, !steppedAside {
             steppedAside = true
-            PrivateTouchBar.minimize(bar)
+            hideBar()
         } else if !on, steppedAside {
             steppedAside = false
-            if keepShowing { showBar() }
+            if wantsBar(model.mood) { showBar() }
         }
+    }
+
+    private func wantsBar(_ m: Mood) -> Bool { keepShowing || (autoShow && m != .idle) }
+
+    /// The small crab button in the Control Strip. Off: nothing is left on the Touch Bar once the bar hides.
+    var showTrayButton: Bool {
+        get { UserDefaults.standard.object(forKey: "showTrayButton") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "showTrayButton") }
     }
 
     var autoShow: Bool {
@@ -400,17 +416,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         let tray = NSCustomTouchBarItem(identifier: trayId)
         tray.view = trayView
         PrivateTouchBar.addSystemTrayItem(tray)
-        PrivateTouchBar.setControlStripPresence(trayId, true)
+        PrivateTouchBar.setControlStripPresence(trayId, showTrayButton)
         PrivateTouchBar.showCloseBox(false)   // no ✕: hide the bar from the menu bar icon instead
 
         setupMenuBar()
 
         model.onMoodChange = { [weak self] m in
             guard let self, !self.steppedAside else { return }
-            if self.keepShowing || (self.autoShow && m != .idle) { self.showBar() }
+            if self.wantsBar(m) { self.showBar() } else if m == .idle { self.hideBar() }   // pop-up only: put it away once Ready
         }
         model.tick()
-        showBar()
+        if wantsBar(model.mood) { showBar() }
 
         timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.frame() }
         RunLoop.main.add(timer!, forMode: .common)
@@ -424,7 +440,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     }
 
     @objc func showBar() { PrivateTouchBar.present(bar, trayId: trayId) }
-    @objc func hideBar() { PrivateTouchBar.minimize(bar) }
+    @objc func hideBar() {
+        // Minimizing parks the bar in its Control Strip button and brings that button back, so close it when the button is off.
+        if showTrayButton { PrivateTouchBar.minimize(bar) } else { PrivateTouchBar.dismiss(bar) }
+        PrivateTouchBar.setControlStripPresence(trayId, showTrayButton)
+    }
 
     @objc private func toggleKeep(_ sender: NSMenuItem) {
         keepShowing.toggle()
@@ -458,6 +478,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         let auto = menu.addItem(withTitle: "Pop up when status changes", action: #selector(toggleAuto(_:)), keyEquivalent: "")
         auto.target = self
         auto.state = autoShow ? .on : .off
+        let tray = menu.addItem(withTitle: "Remove crab icon when done", action: #selector(toggleTrayButton(_:)), keyEquivalent: "")
+        tray.target = self
+        tray.state = showTrayButton ? .off : .on
         menu.addItem(.separator())
         let previewMenu = NSMenu()
         for (title, m) in [("Idle", Mood.idle), ("Building", .working), ("Needs you", .waiting), ("Done + flag", .done)] {
@@ -477,6 +500,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         statusLine.title = "\(s.title.trimmingCharacters(in: CharacterSet(charactersIn: "."))) — \(s.subtitle)"
     }
 
+    @objc private func toggleTrayButton(_ sender: NSMenuItem) {
+        showTrayButton.toggle()
+        sender.state = showTrayButton ? .off : .on
+        PrivateTouchBar.setControlStripPresence(trayId, showTrayButton)
+    }
+
     @objc private func toggleAuto(_ sender: NSMenuItem) {
         autoShow.toggle()
         sender.state = autoShow ? .on : .off
@@ -488,7 +517,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         model.startPreview(m)
     }
 
-    private static func menuIcon() -> NSImage {
+    static func menuIcon() -> NSImage {
         let img = NSImage(size: NSSize(width: 26, height: 18), flipped: true) { r in
             guard let c = NSGraphicsContext.current?.cgContext else { return false }
             Renderer.draw(c, bounds: r.insetBy(dx: 0, dy: 0), scene: Scene(mood: .idle, t: 0, title: "", subtitle: ""), compact: true)
@@ -498,7 +527,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     }
 }
 
-// `TouchbarClaude --version` style CLI flags are not needed; just run the app.
+// `TouchbarClaude --write-icon out.png`: build.sh uses this to make the app icon (menu bar managers like Dimble show it).
+if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--write-icon" {
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1024, pixelsHigh: 1024, bitsPerSample: 8, samplesPerPixel: 4,
+                               hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+    NSColor(white: 0.13, alpha: 1).setFill()
+    NSBezierPath(roundedRect: NSRect(x: 100, y: 100, width: 824, height: 824), xRadius: 185, yRadius: 185).fill()
+    AppDelegate.menuIcon().draw(in: NSRect(x: 188, y: 315, width: 680, height: 470))   // 26:18 aspect
+    NSGraphicsContext.current = nil
+    try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: CommandLine.arguments[2]))
+    exit(0)
+}
+
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
