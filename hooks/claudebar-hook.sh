@@ -10,6 +10,23 @@ mkdir -p "$dir" 2>/dev/null
 
 input=$(cat)
 field() { printf '%s' "$input" | plutil -extract "$1" raw -o - - 2>/dev/null || true; }
+
+# Claude Code fires Stop when a turn ends, even while background work it started (shell commands,
+# subagents, monitors) is still running, and picks the session up again once that work finishes.
+# Stay "working" until nothing is left running, so "Done!" shows once, when everything is finished.
+if [ "$state" = "done" ]; then
+  n=$(field background_tasks)
+  case "$n" in ''|*[!0-9]*) n=0 ;; esac
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    case "$(field "background_tasks.$i.status")" in
+      completed|failed|killed|stopped|cancelled|done) ;;
+      *) state=working; break ;;
+    esac
+    i=$((i + 1))
+  done
+fi
+
 sid=$(field session_id)
 case "$sid" in *"Could not extract"*) sid="" ;; esac
 tool=$(field tool_name)
