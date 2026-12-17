@@ -122,6 +122,60 @@ struct Limits {
     }
 }
 
+/// Plan usage for the thin bars above and below the buttons. It is account-wide, so it is put
+/// together from every session's saved status line rather than just the focus session's.
+struct PlanUsage {
+    static let staleAfter: Double = 15 * 60   // nothing saved for this long: the bars are dimmed
+
+    var fiveHour: Double?, week: Double?   // percent used; nil = unknown, or the window has reset since
+    var stale = false
+
+    static func read(now: Date = Date(),
+                     dir: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar/status")) -> PlanUsage? {
+        let files = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
+            .filter { $0.pathExtension == "json" }
+            .map { ($0, (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast) }
+            .sorted { $0.1 > $1.1 }
+            .prefix(20)
+        var saved: Date?
+        var all: [[String: Any]] = []
+        for (url, at) in files {
+            guard let data = try? Data(contentsOf: url),
+                  let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rl = o["rate_limits"] as? [String: Any] else { continue }
+            if saved == nil { saved = at }
+            all.append(rl)
+        }
+        guard let saved else { return nil }
+        // An idle session can save its old numbers again, so the newest file isn't always right.
+        // Usage only grows within a window: take the latest window, and the highest number in it.
+        func used(_ key: String) -> Double? {
+            let windows = all.compactMap { rl -> (used: Double, reset: Double)? in
+                guard let w = rl[key] as? [String: Any], let used = (w["used_percentage"] as? NSNumber)?.doubleValue,
+                      let reset = (w["resets_at"] as? NSNumber)?.doubleValue, reset > now.timeIntervalSince1970 else { return nil }
+                return (used, reset)
+            }
+            guard let latest = windows.map(\.reset).max() else { return nil }
+            return windows.filter { latest - $0.reset < 3600 }.map(\.used).max()
+        }
+        return PlanUsage(fiveHour: used("five_hour"), week: used("seven_day"),
+                         stale: now.timeIntervalSince(saved) > staleAfter)
+    }
+
+    static let barHeight: CGFloat = 2
+
+    /// The 5-hour bar along the top edge and the weekly one along the bottom.
+    func draw(_ c: CGContext, from x0: CGFloat, to maxX: CGFloat, bounds: CGRect) {
+        guard maxX > x0 else { return }
+        c.saveGState()
+        if stale { c.setAlpha(0.45) }
+        for (used, y) in [(fiveHour, bounds.minY), (week, bounds.maxY - Self.barHeight)] {
+            DetailsRenderer.gauge(c, x: x0, y: y, pct: (used ?? 0) / 100, width: maxX - x0, height: Self.barHeight)
+        }
+        c.restoreGState()
+    }
+}
+
 enum DetailsRenderer {
     private static let labelFont = NSFont.systemFont(ofSize: 9, weight: .semibold)
     private static let valueFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
@@ -183,14 +237,14 @@ enum DetailsRenderer {
         return m >= 60 ? "\(m / 60)h\(m % 60)m" : "\(m)m"
     }
 
-    static func gauge(_ c: CGContext, x: CGFloat, y: CGFloat, pct: Double, width w: CGFloat = 32) {
-        let h: CGFloat = 6
+    static func gauge(_ c: CGContext, x: CGFloat, y: CGFloat, pct: Double, width w: CGFloat = 32, height h: CGFloat = 6) {
         c.setFillColor(CGColor(gray: 1, alpha: 0.18))
         c.fill(CGRect(x: x, y: y, width: w, height: h))
         let p = min(1, max(0, pct))
         let color: CGColor = p < 0.6 ? CGColor(srgbRed: 0.55, green: 0.82, blue: 0.49, alpha: 1)
             : p < 0.85 ? CGColor(srgbRed: 0.95, green: 0.76, blue: 0.31, alpha: 1)
             : CGColor(srgbRed: 0.91, green: 0.40, blue: 0.36, alpha: 1)
+        guard p > 0 else { return }
         c.setFillColor(color)
         c.fill(CGRect(x: x, y: y, width: max(1, w * CGFloat(p)), height: h))
     }

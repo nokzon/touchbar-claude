@@ -162,6 +162,17 @@ final class StatusModel {
         return (d, l)
     }
 
+    private var usageCache: (at: Double, usage: PlanUsage?)?
+    /// Plan usage for the thin bars, re-read at most every 2 seconds.
+    func planUsage() -> PlanUsage? {
+        if Demo.active { return Demo.usage }
+        let now = CACurrentMediaTime()
+        if let c = usageCache, now - c.at < 2 { return c.usage }
+        let u = PlanUsage.read()
+        usageCache = (now, u)
+        return u
+    }
+
     // MARK: Jump to the session (tap)
 
     /// Brings the app running the focus session to the front (Terminal, iTerm, VS Code, Claude...).
@@ -435,6 +446,11 @@ final class MascotView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
+        // The Control Strip can cover the bar's right end, so stop where the view is still visible.
+        let maxX = min(bounds.maxX, visibleRect.isEmpty ? bounds.maxX : visibleRect.maxX) - 4
+        if !compact, !showingDetails {
+            model.planUsage()?.draw(c, from: Renderer.textX(bounds), to: maxX, bounds: bounds)
+        }
         if showingDetails {
             chipHits = []
             Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46, height: bounds.height), scene: model.scene(), compact: true)
@@ -454,8 +470,6 @@ final class MascotView: NSView {
         } else if !compact, MascotView.sessionChips, case let chips = model.chips(), chips.count >= 2 {
             // Two or more sessions: one chip per session instead of the status text.
             Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: false, text: false)
-            // The Control Strip can cover the bar's right end, so stop where the view is still visible.
-            let maxX = min(bounds.maxX, visibleRect.isEmpty ? bounds.maxX : visibleRect.maxX) - 4
             let row = ChipsRenderer.draw(c, from: Renderer.textX(bounds), to: maxX, bounds: bounds, chips: chips,
                                          pressed: pressedChip, pressLevel: pressLevel, scroll: rowScroll, slide: true)
             chipHits = row.hits
