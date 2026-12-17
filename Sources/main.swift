@@ -475,6 +475,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     let model = StatusModel()
     let trayId = NSTouchBarItem.Identifier("com.touchbarclaude.tray")
     let mainId = NSTouchBarItem.Identifier("com.touchbarclaude.main")
+    let noCloseId = NSTouchBarItem.Identifier("com.touchbarclaude.noclose")
     var bar: NSTouchBar!
     var trayView: MascotView!
     var fullView: MascotView!
@@ -558,6 +559,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         bar = NSTouchBar()
         bar.delegate = self
         bar.defaultItemIdentifiers = [mainId]
+        bar.escapeKeyReplacementItemIdentifier = noCloseId   // newer macOS shows the ✕ despite showCloseBox(false)
 
         let tray = NSCustomTouchBarItem(identifier: trayId)
         tray.view = trayView
@@ -621,6 +623,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     }
 
     func touchBar(_ touchBar: NSTouchBar, makeItemForIdentifier id: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
+        if id == noCloseId {   // an empty item in the ✕'s place; with no width, macOS leaves the whole bar blank
+            let empty = NSView()
+            empty.widthAnchor.constraint(equalToConstant: 1).isActive = true
+            let item = NSCustomTouchBarItem(identifier: id)
+            item.view = empty
+            return item
+        }
         guard id == mainId else { return nil }
         let item = NSCustomTouchBarItem(identifier: id)
         item.view = fullView
