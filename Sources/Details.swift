@@ -9,8 +9,16 @@ struct SessionDetails: Equatable {
     var lastReply: Date?
     var project = ""
     var branch = ""
+    var target = ""           // the file or command the running tool is working on, from the hook
+    var tool = ""             // the tool running now ("" between tools), from the session file
+    var started: Date?        // when the hook first saw the session
 
     var modelName: String { Self.prettyModel(model) }
+
+    static func toolLabel(_ tool: String) -> String {
+        let t = StatusModel.label(for: tool)
+        return (tool.isEmpty ? "Working" : t).uppercased()
+    }
 
     /// The model id without its "[1m]" marker or release date ("-20251001", or "@20251001" on Vertex).
     static func baseModel(_ id: String) -> String {
@@ -92,6 +100,7 @@ struct Limits {
     var fiveHour: Double?, fiveReset: Double?
     var week: Double?, weekReset: Double?
     var contextLimit: Int?
+    var cost: Double?         // session cost so far (USD), as reported by Claude Code's status line
 
     static func read(sessionId: String, details d: SessionDetails, now: Date = Date(),
                      dir: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar/status")) -> Limits? {
@@ -107,6 +116,7 @@ struct Limits {
            SessionDetails.baseModel(id) == SessionDetails.baseModel(d.model) {
             l.contextLimit = (w["context_window_size"] as? Int).flatMap { $0 > 0 ? $0 : nil }
         }
+        if let c = (o["cost"] as? [String: Any])?["total_cost_usd"] as? NSNumber { l.cost = c.doubleValue }
         // Replies bring new numbers, so they must be saved after the latest one. The file is also rewritten
         // without new numbers, so their age counts from that reply.
         if saved >= reply, now.timeIntervalSince(reply) <= freshFor, let rl = o["rate_limits"] as? [String: Any] {
@@ -162,6 +172,7 @@ enum DetailsRenderer {
                 chip("CONTEXT", compactTokens(d.contextTokens))
             }
         }
+        if !d.target.isEmpty { chip("NOW · \(SessionDetails.toolLabel(d.tool))", d.target, maxWidth: 170) }
         // Plan limits: one group, each a progress bar with its label and reset time on top.
         func limit(_ name: String, _ used: Double, _ reset: Double, joined: Bool) {
             let label = "\(name) ↻\(resetIn(reset))", value = "\(Int(used.rounded()))%"
@@ -170,6 +181,8 @@ enum DetailsRenderer {
         }
         if let used = l?.fiveHour, let reset = l?.fiveReset { limit("5 HOURS", used, reset, joined: false) }
         if let used = l?.week, let reset = l?.weekReset { limit("WEEK", used, reset, joined: l?.fiveHour != nil) }
+        if let cost = l?.cost, cost > 0 { chip("COST", String(format: "$%.2f", cost)) }
+        if let t = d.started { chip("SESSION", StatusModel.duration(Date().timeIntervalSince(t))) }
         if !d.project.isEmpty { chip("PROJECT", d.project + (d.branch.isEmpty ? "" : " (\(d.branch))")) }
     }
 
