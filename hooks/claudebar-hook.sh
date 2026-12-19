@@ -55,7 +55,22 @@ GIT
   # Line 7: the Claude app's own id for this session (local_...), so a tap can open its chat.
   # Only set for sessions the Claude app runs.
   host=$(printf '%s' "${CLAUDE_CODE_HOST_SESSION_ID:-}" | tr -cd 'A-Za-z0-9_-')
-  printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$transcript" "$cwd" "$app" "$chain" "$project" "$branch" "$host" > "$meta/$sid"
+  # Line 8: what the current tool is working on (a file name, or the start of a command); empty
+  # between tools. Line 9: when the session was first seen.
+  target=$(field tool_input.file_path); case "$target" in *"Could not extract"*) target="" ;; esac
+  if [ -n "$target" ]; then
+    target=${target##*/}
+  else
+    target=$(field tool_input.command); case "$target" in *"Could not extract"*) target="" ;; esac
+  fi
+  # Skip a leading "cd dir &&" and VAR=value prefixes, so the command itself shows.
+  target=$(printf '%s' "$target" | sed -E 's/^cd [^&;]*(&&|;) *//; s/^([A-Za-z_][A-Za-z0-9_]*=[^ ]* +)+//')
+  target=$(printf '%s' "$target" | tr '\n\t' '  ' | tr -cd '[:print:]' | cut -c1-40)
+  [ "$state" != "working" ] && target=""
+  started=""
+  [ -f "$meta/$sid" ] && started=$(sed -n 9p "$meta/$sid")
+  case "$started" in ''|*[!0-9]*) started=$(date +%s) ;; esac
+  printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$transcript" "$cwd" "$app" "$chain" "$project" "$branch" "$host" "$target" "$started" > "$meta/$sid"
 fi
 
 if [ "$state" = "end" ]; then
