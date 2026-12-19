@@ -452,12 +452,16 @@ final class MascotView: NSView {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
         if showingDetails {
             chipHits = []
-            Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46, height: bounds.height), scene: model.scene(), compact: true)
+            // While building, the mascot keeps its brick wall, which needs a little more room.
+            let lead: CGFloat = model.mood == .working ? 18 : 0
+            Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46 + lead, height: bounds.height), scene: model.scene(), compact: true, wall: true)
             let (d, l) = model.detailInfo(for: detailsSession)
             var detailBounds = bounds
+            detailBounds.origin.x += lead
+            detailBounds.size.width -= lead
             // A held session button: show it left of its details, so you can see whose they are.
             if let sid = detailsSession, let chip = model.chips().first(where: { $0.sessionId == sid }) {
-                let x0 = bounds.minX + 54
+                let x0 = bounds.minX + 54 + lead
                 let hit = ChipsRenderer.draw(c, from: x0, to: x0 + 150, bounds: bounds, chips: [chip],
                                              pressed: pressedChip, pressLevel: pressLevel).hits
                 if let r = hit.first?.0 {   // the details start where they always do, just after the button

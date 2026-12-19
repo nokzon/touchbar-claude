@@ -63,6 +63,8 @@ GIT
   else
     target=$(field tool_input.command); case "$target" in *"Could not extract"*) target="" ;; esac
   fi
+  # Skip a leading "cd dir &&" and VAR=value prefixes, so the command itself shows.
+  target=$(printf '%s' "$target" | sed -E 's/^cd [^&;]*(&&|;) *//; s/^([A-Za-z_][A-Za-z0-9_]*=[^ ]* +)+//')
   target=$(printf '%s' "$target" | tr '\n\t' '  ' | tr -cd '[:print:]' | cut -c1-40)
   [ "$state" != "working" ] && target=""
   started=""
