@@ -378,7 +378,7 @@ enum Renderer {
     }
 
     /// `text: false` draws only the mascot, leaving the rest of the full bar to the session chips.
-    static func draw(_ c: CGContext, bounds: CGRect, scene: Scene, compact: Bool, text: Bool = true) {
+    static func draw(_ c: CGContext, bounds: CGRect, scene: Scene, compact: Bool, text: Bool = true, wall: Bool = false) {
         let s0 = bounds.height / G.viewUnits
         let top = viewTop(scene)
         let s = bounds.height / (G.ground + 3 - top)
@@ -393,11 +393,11 @@ enum Renderer {
         c.clip(to: bounds)
         c.translateBy(x: x0, y: bounds.minY - top * s)
         c.scaleBy(x: s, y: s)
-        drawStage(c, scene, compact: compact)
+        drawStage(c, scene, compact: compact, wall: wall)
         c.restoreGState()
     }
 
-    private static func drawStage(_ c: CGContext, _ sc: Scene, compact: Bool) {
+    private static func drawStage(_ c: CGContext, _ sc: Scene, compact: Bool, wall: Bool = false) {
         let t = sc.t
         switch sc.mood {
         case .idle:
@@ -411,7 +411,7 @@ enum Renderer {
             drawBubble(c, t)
 
         case .working:
-            if !compact { drawWall(c, t) }
+            if !compact || wall { drawWall(c, t) }
             drawMascot(c, workingPose(t), prop: drawHammer)
             drawSparks(c, t)
 

@@ -153,6 +153,9 @@ final class StatusModel {
                 // Lines 5-6 come from the hook; a session last seen by an older hook only has its folder.
                 info.project = lines.count > 5 ? lines[4] : (lines[1] as NSString).lastPathComponent
                 info.branch = lines.count > 5 ? lines[5] : ""
+                info.target = lines.count > 8 ? lines[7] : ""
+                info.started = lines.count > 8 ? Double(lines[8]).map { Date(timeIntervalSince1970: $0) } : nil
+                info.tool = sessions.first(where: { $0.id == sid && $0.state == "working" })?.tool ?? ""
                 d = info
             }
         }
@@ -227,18 +230,24 @@ final class StatusModel {
         let isPreview = preview != nil
         switch mood {
         case .idle:
-            return Scene(mood: .idle, t: t, title: "Ready", subtitle: "Waiting for your prompt")
+            let n = sessions.count
+            return Scene(mood: .idle, t: t, title: "Ready",
+                         subtitle: n == 0 ? "No Claude sessions open" : n == 1 ? "Idle · hold for details" : "\(n) sessions idle · hold for details")
         case .waiting:
             let n = waiting.count
-            return Scene(mood: .waiting, t: t, title: "Needs you",
-                         subtitle: n > 1 ? "\(n) sessions are asking for permission" : "Claude is asking for permission")
+            var sub = n > 1 ? "\(n) sessions need approval" : "Approve or deny to continue"
+            if let s = waiting.min(by: { $0.since < $1.since }), !isPreview { sub += " · waiting \(Self.duration(now - s.since))" }
+            return Scene(mood: .waiting, t: t, title: "Needs you", subtitle: sub)
         case .working:
             let dots = String(repeating: ".", count: Int(t * 2.5) % 4)
             let w = working.sorted { $0.updated > $1.updated }
             var sub: String
             if let s = w.first, !isPreview {
-                sub = "\(Self.label(for: s.tool)) · \(Self.duration(now - s.workStart))"
-                if w.count > 1 { sub += " · \(w.count) sessions" }
+                sub = Self.label(for: s.tool)
+                let target = Self.target(of: s.id)
+                if !target.isEmpty { sub += " " + target }
+                sub += " · \(Self.duration(now - s.workStart))"
+                if w.count > 1 { sub += " · +\(w.count - 1) more" }
             } else {
                 sub = "Editing files · \(Self.duration(t))"
             }
@@ -249,10 +258,16 @@ final class StatusModel {
         case .done:
             var sub = "All finished"
             if let s = done.max(by: { $0.since < $1.since }), !isPreview, s.workStart > 0, s.since > s.workStart {
-                sub = "Finished in \(Self.duration(s.since - s.workStart))"
+                sub = "Finished in \(Self.duration(s.since - s.workStart)) · your turn"
             }
             return Scene(mood: .done, t: t, title: "Done!", subtitle: sub)
         }
+    }
+
+    /// The file or command the session's running tool is on (written by the hook), else "".
+    static func target(of sid: String) -> String {
+        let l = SessionMeta.lines(sid)
+        return l.count > 8 ? l[7] : ""
     }
 
     static func label(for tool: String) -> String {
@@ -376,7 +391,7 @@ final class MascotView: NSView {
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    static let fullWidth: CGFloat = 660
+    static let fullWidth: CGFloat = 560   // leaves room for the buttons beside it
     override var isFlipped: Bool { true }
     override var intrinsicContentSize: NSSize { NSSize(width: compact ? 46 : Self.fullWidth, height: 30) }
 
@@ -437,12 +452,16 @@ final class MascotView: NSView {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
         if showingDetails {
             chipHits = []
-            Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46, height: bounds.height), scene: model.scene(), compact: true)
+            // While building, the mascot keeps its brick wall, which needs a little more room.
+            let lead: CGFloat = model.mood == .working ? 18 : 0
+            Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46 + lead, height: bounds.height), scene: model.scene(), compact: true, wall: true)
             let (d, l) = model.detailInfo(for: detailsSession)
             var detailBounds = bounds
+            detailBounds.origin.x += lead
+            detailBounds.size.width -= lead
             // A held session button: show it left of its details, so you can see whose they are.
             if let sid = detailsSession, let chip = model.chips().first(where: { $0.sessionId == sid }) {
-                let x0 = bounds.minX + 54
+                let x0 = bounds.minX + 54 + lead
                 let hit = ChipsRenderer.draw(c, from: x0, to: x0 + 150, bounds: bounds, chips: [chip],
                                              pressed: pressedChip, pressLevel: pressLevel).hits
                 if let r = hit.first?.0 {   // the details start where they always do, just after the button
@@ -481,6 +500,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     var statusItem: NSStatusItem!
     var timer: Timer?
     let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private var lastButtonCheck = 0.0
+    private var approveTarget: StatusModel.Session?
 
     /// Bring the bar back on every status change, Ready included. Closing it with ✕ (or Hide)
     /// still works: it stays closed until Claude's status next changes.
@@ -557,7 +578,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
 
         bar = NSTouchBar()
         bar.delegate = self
-        bar.defaultItemIdentifiers = [mainId]
+        bar.defaultItemIdentifiers = [mainId, Controls.newId, Controls.folderId]
 
         let tray = NSCustomTouchBarItem(identifier: trayId)
         tray.view = trayView
@@ -582,8 +603,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         pauseWhileScreensSleep()
     }
 
+    /// Approve / Deny join the bar only while exactly one Terminal session asks for permission.
+    private func refreshButtons() {
+        guard CACurrentMediaTime() - lastButtonCheck > 0.4 else { return }
+        lastButtonCheck = CACurrentMediaTime()
+        approveTarget = Controls.approvable(model)
+        let ids: [NSTouchBarItem.Identifier] = approveTarget == nil
+            ? [mainId, Controls.newId, Controls.folderId]
+            : [mainId, Controls.approveId, Controls.denyId, Controls.newId, Controls.folderId]
+        if bar.defaultItemIdentifiers != ids { bar.defaultItemIdentifiers = ids }
+    }
+
+    @objc private func approvePressed() { if let s = approveTarget { Controls.answer(.approve, session: s) } }
+    @objc private func denyPressed() { if let s = approveTarget { Controls.answer(.deny, session: s) } }
+    @objc private func newPressed() { Controls.newSession(in: model.focusSession?.id) }
+    @objc private func folderPressed() { Controls.openFolder(of: model.focusSession?.id) }
+
     private func frame() {
         model.tick()
+        refreshButtons()
         checkScreenshot()
         // macOS skips drawing the full bar on its own while it's hidden. The small mascot in the
         // Control Strip is covered while the full bar is up, but would still be drawn: skip it.
@@ -621,10 +659,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     }
 
     func touchBar(_ touchBar: NSTouchBar, makeItemForIdentifier id: NSTouchBarItem.Identifier) -> NSTouchBarItem? {
-        guard id == mainId else { return nil }
-        let item = NSCustomTouchBarItem(identifier: id)
-        item.view = fullView
-        return item
+        switch id {
+        case mainId:
+            let item = NSCustomTouchBarItem(identifier: id)
+            item.view = fullView
+            return item
+        case Controls.approveId:
+            return Controls.button(id, title: "Approve", symbol: "checkmark", tint: .systemGreen, target: self, action: #selector(approvePressed))
+        case Controls.denyId:
+            return Controls.button(id, title: "Deny", symbol: "xmark", tint: .systemRed, target: self, action: #selector(denyPressed))
+        case Controls.newId:
+            return Controls.button(id, title: "", symbol: "plus", target: self, action: #selector(newPressed))
+        case Controls.folderId:
+            return Controls.button(id, title: "", symbol: "folder", target: self, action: #selector(folderPressed))
+        default:
+            return nil
+        }
     }
 
     // MARK: Menu bar
