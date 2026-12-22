@@ -65,6 +65,7 @@ final class StatusModel {
         let now = CACurrentMediaTime()
         guard now - lastPoll >= 0.4 else { return }
         lastPoll = now
+        Cleanup.runIfDue()
         sessions = Self.readSessions()
         var m = computeMood()
         if let p = preview {
