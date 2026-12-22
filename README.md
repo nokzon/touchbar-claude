@@ -19,7 +19,7 @@ With two or more Claude Code sessions, the bar shows a session button for each o
 | Session button | Means |
 |---|---|
 | Orange | Asking for permission, and for how long |
-| Green | Finished, your turn. Once you tap it, it turns grey and moves behind the working ones |
+| Green | Finished, your turn. Once you tap it (or open its chat in the Claude app yourself), it turns grey and moves behind the working ones |
 | Spinner | Working |
 | Grey ring | Idle |
 

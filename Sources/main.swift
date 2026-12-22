@@ -52,9 +52,9 @@ final class StatusModel {
     private(set) var mood: Mood = .idle
     private(set) var animStart = CACurrentMediaTime()
     private(set) var sessions: [Session] = []
-    /// Finished sessions whose chip you tapped, by when they finished: their chip goes grey, behind
-    /// the working ones, until the session changes state again (you type in it, it asks for
-    /// permission...). `seenAt` is when you tapped each one, so the latest tapped comes first.
+    /// Finished sessions you have looked at (tapped, or opened in the Claude app), by when they
+    /// finished: their chip goes grey, behind the working ones, until the session changes state again
+    /// (you type in it, it asks for permission...). `seenAt` is when you looked, the latest first.
     var seenDone: [String: Double] = [:]
     var seenAt: [String: Double] = [:]
     private var lastPoll = 0.0
@@ -71,6 +71,15 @@ final class StatusModel {
             if now < p.until { m = p.mood } else { preview = nil }
         }
         setMood(m)
+        let unseen = sessions.filter { $0.state == "done" && seenDone[$0.id] != $0.since }
+        OpenedChats.check(unseen, now: now) { [weak self] s, at in self?.markSeen(s, at: at) }
+    }
+
+    /// You have looked at a finished session (tapped it, or opened its chat): its button goes grey
+    /// and moves behind the working ones.
+    func markSeen(_ s: Session, at time: Double) {
+        if seenDone[s.id] != s.since { seenAt[s.id] = time }
+        seenDone[s.id] = s.since
     }
 
     func startPreview(_ m: Mood) {
@@ -548,8 +557,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
             guard let model = self?.model else { return }
             // A finished chip you tap has done its job: grey it and move it behind the working ones.
             if let s = model.sessions.first(where: { $0.id == sid }), s.state == "done" {
-                if model.seenDone[sid] != s.since { model.seenAt[sid] = Date().timeIntervalSince1970 }
-                model.seenDone[sid] = s.since
+                model.markSeen(s, at: Date().timeIntervalSince1970)
             }
             model.activate(sessionId: sid)
         }
