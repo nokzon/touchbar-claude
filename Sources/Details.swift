@@ -169,8 +169,8 @@ struct PlanUsage {
         guard maxX > x0 else { return }
         c.saveGState()
         if stale { c.setAlpha(0.45) }
-        for (used, y) in [(fiveHour, bounds.minY), (week, bounds.maxY - Self.barHeight)] {
-            DetailsRenderer.gauge(c, x: x0, y: y, pct: (used ?? 0) / 100, width: maxX - x0, height: Self.barHeight)
+        for case let (used?, y) in [(fiveHour, bounds.minY), (week, bounds.maxY - Self.barHeight)] {   // unknown: no bar, not an empty one
+            DetailsRenderer.gauge(c, x: x0, y: y, pct: used / 100, width: maxX - x0, height: Self.barHeight)
         }
         c.restoreGState()
     }

@@ -105,6 +105,10 @@ Claude Code only shares them in Terminal, and only with a Claude subscription (n
 
 Using your own status line? See [Already have a status line?](#already-have-a-status-line)
 
+### Plan usage bars
+
+Two thin bars run along the top and bottom of the bar: the 5-hour limit on top, the weekly one at the bottom, green, then yellow, then red. They come from the same place as the usage in the details, so they too need Claude Code in Terminal with a Claude subscription. They fade when nothing new has come in for 15 minutes, and a bar with no number yet isn't drawn. To turn them off, untick **Plan usage bars** in the menu bar icon.
+
 <br>
 
 ## Install („• ֊ •„)
