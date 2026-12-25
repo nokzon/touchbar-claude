@@ -138,28 +138,57 @@ struct PlanUsage {
             .sorted { $0.1 > $1.1 }
             .prefix(20)
         var saved: Date?
-        var all: [[String: Any]] = []
+        var all: [(limits: [String: Any], saved: Date, transcript: String?)] = []
         for (url, at) in files {
             guard let data = try? Data(contentsOf: url),
                   let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let rl = o["rate_limits"] as? [String: Any] else { continue }
             if saved == nil { saved = at }
-            all.append(rl)
+            all.append((rl, at, o["transcript_path"] as? String))
         }
         guard let saved else { return nil }
-        // An idle session can save its old numbers again, so the newest file isn't always right.
-        // Usage only grows within a window: take the latest window, and the highest number in it.
+        // An idle session can save its old numbers again, so the newest file isn't always right: numbers are
+        // as old as the session's last reply. The highest isn't either, as a limit reset by hand drops to 0
+        // within the same window. So: the latest window, and the number from the latest reply in it.
+        var replies: [String: Date] = [:]
         func used(_ key: String) -> Double? {
-            let windows = all.compactMap { rl -> (used: Double, reset: Double)? in
-                guard let w = rl[key] as? [String: Any], let used = (w["used_percentage"] as? NSNumber)?.doubleValue,
+            let windows = all.compactMap { s -> (used: Double, reset: Double, saved: Date, transcript: String?)? in
+                guard let w = s.limits[key] as? [String: Any], let used = (w["used_percentage"] as? NSNumber)?.doubleValue,
                       let reset = (w["resets_at"] as? NSNumber)?.doubleValue, reset > now.timeIntervalSince1970 else { return nil }
-                return (used, reset)
+                return (used, reset, s.saved, s.transcript)
             }
             guard let latest = windows.map(\.reset).max() else { return nil }
-            return windows.filter { latest - $0.reset < 3600 }.map(\.used).max()
+            let current = windows.filter { latest - $0.reset < 3600 }
+            var best: (used: Double, at: Date)?
+            for w in current {   // newest file first
+                if let best, w.saved <= best.at { break }   // the rest can't be newer
+                guard let path = w.transcript, let reply = replies[path] ?? lastReply(transcript: path) else { continue }
+                replies[path] = reply
+                let at = min(reply, w.saved)   // saved before the reply: numbers from an earlier one
+                if best == nil || at > best!.at { best = (w.used, at) }
+            }
+            return best?.used ?? current.map(\.used).max()   // no reply times: usage normally only grows
         }
         return PlanUsage(fiveHour: used("five_hour"), week: used("seven_day"),
                          stale: now.timeIntervalSince(saved) > staleAfter)
+    }
+
+    /// Time of the last reply, from the end of the transcript only: it can be over 100 MB.
+    private static func lastReply(transcript path: String) -> Date? {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? fh.close() }
+        let size = (try? fh.seekToEnd()) ?? 0
+        try? fh.seek(toOffset: size > 262_144 ? size - 262_144 : 0)
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        for line in fh.readDataToEndOfFile().split(separator: UInt8(ascii: "\n")).reversed() {
+            guard let o = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  o["type"] as? String == "assistant", let msg = o["message"] as? [String: Any],
+                  msg["model"] as? String != "<synthetic>",   // an error notice, not a reply
+                  let at = (o["timestamp"] as? String).flatMap(iso.date) else { continue }
+            return at
+        }
+        return nil
     }
 
     static let barHeight: CGFloat = 2
