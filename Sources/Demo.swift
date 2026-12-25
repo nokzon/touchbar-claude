@@ -53,6 +53,8 @@ enum Demo {
     /// The held chip in the `details` scene.
     static var heldSession: String? { scene == "details" ? "c" : nil }
 
+    static let usage = PlanUsage(fiveHour: 23, week: 41)
+
     static func details(_ sid: String) -> (SessionDetails?, Limits?)? {
         guard active else { return nil }
         var d = SessionDetails()

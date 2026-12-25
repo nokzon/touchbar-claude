@@ -162,6 +162,27 @@ final class StatusModel {
         return (d, l)
     }
 
+    private var usage: PlanUsage?
+    private var usageReadAt: Double = -.infinity
+    private static let usageQueue = DispatchQueue(label: "plan-usage", qos: .utility)
+    /// Plan usage for the thin bars. Re-read at most every 2 seconds, off the main thread, as the
+    /// status folder can hold many files: until a read finishes, the last result is shown.
+    func planUsage() -> PlanUsage? {
+        if Demo.active { return Demo.usage }
+        let now = CACurrentMediaTime()
+        if now - usageReadAt >= 2 {
+            usageReadAt = .infinity   // one read at a time
+            Self.usageQueue.async {
+                let u = PlanUsage.read()
+                DispatchQueue.main.async { [weak self] in
+                    self?.usage = u
+                    self?.usageReadAt = CACurrentMediaTime()
+                }
+            }
+        }
+        return usage
+    }
+
     // MARK: Jump to the session (tap)
 
     /// Brings the app running the focus session to the front (Terminal, iTerm, VS Code, Claude...).
@@ -328,6 +349,11 @@ final class MascotView: NSView {
         get { UserDefaults.standard.object(forKey: "sessionChips") as? Bool ?? true }
         set { UserDefaults.standard.set(newValue, forKey: "sessionChips") }
     }
+    /// Menu bar → "Plan usage bars" (on unless turned off).
+    static var usageBars: Bool {
+        get { UserDefaults.standard.object(forKey: "usageBars") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "usageBars") }
+    }
     /// How long the details stay up before the bar goes back to the chips or status.
     static let detailsSeconds: Double = 15
     var showingDetails: Bool { !compact && CACurrentMediaTime() < detailsUntil }
@@ -435,6 +461,11 @@ final class MascotView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let c = NSGraphicsContext.current?.cgContext else { return }
+        // The Control Strip can cover the bar's right end, so stop where the view is still visible.
+        let maxX = min(bounds.maxX, visibleRect.isEmpty ? bounds.maxX : visibleRect.maxX) - 4
+        if !compact, !showingDetails, MascotView.usageBars {
+            model.planUsage()?.draw(c, from: Renderer.textX(bounds), to: maxX, bounds: bounds)
+        }
         if showingDetails {
             chipHits = []
             Renderer.draw(c, bounds: NSRect(x: 0, y: 0, width: 46, height: bounds.height), scene: model.scene(), compact: true)
@@ -454,8 +485,6 @@ final class MascotView: NSView {
         } else if !compact, MascotView.sessionChips, case let chips = model.chips(), chips.count >= 2 {
             // Two or more sessions: one chip per session instead of the status text.
             Renderer.draw(c, bounds: bounds, scene: model.scene(), compact: false, text: false)
-            // The Control Strip can cover the bar's right end, so stop where the view is still visible.
-            let maxX = min(bounds.maxX, visibleRect.isEmpty ? bounds.maxX : visibleRect.maxX) - 4
             let row = ChipsRenderer.draw(c, from: Renderer.textX(bounds), to: maxX, bounds: bounds, chips: chips,
                                          pressed: pressedChip, pressLevel: pressLevel, scroll: rowScroll, slide: true)
             chipHits = row.hits
@@ -649,6 +678,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         let chipsItem = menu.addItem(withTitle: "Show session buttons", action: #selector(toggleChips(_:)), keyEquivalent: "")
         chipsItem.target = self
         chipsItem.state = MascotView.sessionChips ? .on : .off
+        let barsItem = menu.addItem(withTitle: "Plan usage bars", action: #selector(toggleBars(_:)), keyEquivalent: "")
+        barsItem.target = self
+        barsItem.state = MascotView.usageBars ? .on : .off
         menu.addItem(.separator())
         let previewMenu = NSMenu()
         for (title, m) in [("Idle", Mood.idle), ("Building", .working), ("Needs you", .waiting), ("Done + flag", .done)] {
@@ -671,6 +703,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     @objc private func toggleChips(_ sender: NSMenuItem) {
         MascotView.sessionChips.toggle()
         sender.state = MascotView.sessionChips ? .on : .off
+    }
+
+    @objc private func toggleBars(_ sender: NSMenuItem) {
+        MascotView.usageBars.toggle()
+        sender.state = MascotView.usageBars ? .on : .off
     }
 
     @objc private func toggleAuto(_ sender: NSMenuItem) {

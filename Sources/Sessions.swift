@@ -153,7 +153,7 @@ extension StatusModel {
 enum ChipsRenderer {
     private static let nameFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
     private static let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-    private static let h: CGFloat = 22, pad: CGFloat = 8, dot: CGFloat = 8, gap: CGFloat = 6
+    private static let h: CGFloat = 20, pad: CGFloat = 8, dot: CGFloat = 8, gap: CGFloat = 6
     private static let spacing: CGFloat = 6, maxW: CGFloat = 190, minW: CGFloat = 72
 
     private static func rgb(_ hex: UInt32, _ a: CGFloat = 1) -> CGColor {
@@ -344,8 +344,8 @@ enum ChipsRenderer {
     /// How far the head rises: just its top and the top of its eyes.
     private static let headRise: CGFloat = 4
 
-    /// Buttons sit low in the bar, leaving room above them for a raised hand.
-    private static func top(_ bounds: CGRect) -> CGFloat { bounds.maxY - 2 - h }
+    /// Buttons sit low in the bar, leaving room above them for a raised hand and below for the weekly usage bar.
+    private static func top(_ bounds: CGRect) -> CGFloat { bounds.maxY - PlanUsage.barHeight - 2 - h }
 
     /// Shares `room` out: chips that need less keep their natural width, the rest split what's left.
     private static func fit(_ nat: [CGFloat], room: CGFloat) -> [CGFloat] {
