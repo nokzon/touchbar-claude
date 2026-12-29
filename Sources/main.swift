@@ -480,6 +480,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     var fullView: MascotView!
     var statusItem: NSStatusItem!
     var timer: Timer?
+    private var lastRedraw = 0.0
     let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
 
     /// Bring the bar back on every status change, Ready included. Closing it with ✕ (or Hide)
@@ -585,6 +586,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     private func frame() {
         model.tick()
         checkScreenshot()
+        let now = CACurrentMediaTime()
+        let interval = model.mood == .idle ? 1.0 / 10 : 1.0 / 20
+        guard now - lastRedraw >= interval else { return }
+        lastRedraw = now
         // macOS skips drawing the full bar on its own while it's hidden. The small mascot in the
         // Control Strip is covered while the full bar is up, but would still be drawn: skip it.
         fullView.needsDisplay = true
