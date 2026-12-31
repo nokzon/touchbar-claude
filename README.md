@@ -56,6 +56,21 @@ With one session, the bar shows what it's doing in words:
 <br>
 <br>
 
+## Little animations (ᵕ—ᴗ—)
+
+| The mascot | When |
+|---|---|
+| Naps | After 2 quiet minutes |
+| Is happy, with a bow | When you pet it: slide a finger back and forth over it, also while it works |
+| Yawns | The first quiet moment of the morning (6 to 11) |
+| Offers a stretch timer | After an hour of Claude working |
+| Wanders the whole bar | When no session is open |
+| Looks tired or stressed | When the context or a usage limit reaches 80% (Terminal sessions) |
+
+See most of them in the menu bar icon → **Preview animation**.
+
+<br>
+
 ## Tap and hold (｡- .•)
 
 - **Tap a session button** (or the mascot) to jump to that session: its Terminal tab, or its chat in the Claude app.
@@ -179,6 +194,8 @@ That removes its hooks, files and start-at-login, then deletes the app. Your own
 ## Credits
 
 The mascot's animations were helped along by [Reverse-Engineering Claude.ai's Mascot Animations with SVG and GSAP](https://tympanus.net/codrops/2026/05/05/reverse-engineering-claude-ais-mascot-animations-with-svg-and-gsap/) on Codrops.
+
+Napping, petting, yawning, stretching, wandering and the tired and stressed looks are by [Dalia](https://github.com/DaliaAbb), fitted to the session buttons by [Paul](https://github.com/PaulNae).
 
 <br>
 

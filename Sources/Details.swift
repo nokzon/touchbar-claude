@@ -92,6 +92,7 @@ struct Limits {
     var fiveHour: Double?, fiveReset: Double?
     var week: Double?, weekReset: Double?
     var contextLimit: Int?
+    var context: Double?          // how full this session's context window is, 0...100
 
     static func read(sessionId: String, details d: SessionDetails, now: Date = Date(),
                      dir: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude/claudebar/status")) -> Limits? {
@@ -106,6 +107,7 @@ struct Limits {
            let id = (o["model"] as? [String: Any])?["id"] as? String,
            SessionDetails.baseModel(id) == SessionDetails.baseModel(d.model) {
             l.contextLimit = (w["context_window_size"] as? Int).flatMap { $0 > 0 ? $0 : nil }
+            l.context = (w["used_percentage"] as? NSNumber)?.doubleValue
         }
         // Replies bring new numbers, so they must be saved after the latest one. The file is also rewritten
         // without new numbers, so their age counts from that reply.
@@ -119,6 +121,38 @@ struct Limits {
             if let (used, reset) = window("seven_day") { l.week = used; l.weekReset = reset }
         }
         return l
+    }
+}
+
+/// Why the mascot looks tired (context nearly full) or stressed (a plan limit nearly used up).
+struct Warning {
+    static let threshold = 80.0   // percent
+
+    var health: Health
+    var text: String              // shown when idle
+    var short: String             // added to the subtitle while working
+
+    /// A plan limit comes first: it stops everything, a full context only needs /compact.
+    /// `context` is nil when there's no running session to warn about.
+    static func from(_ l: Limits, context: Double?) -> Warning? {
+        let now = Date().timeIntervalSince1970
+        let plan = [("5h limit", l.fiveHour, l.fiveReset), ("weekly limit", l.week, l.weekReset)]
+        let hit = plan.compactMap { name, used, reset -> (String, Double, Double?)? in
+            // A limit whose reset time has passed is old data.
+            guard let used, used >= threshold, (reset ?? .infinity) > now else { return nil }
+            return (name, used, reset)
+        }.max { $0.1 < $1.1 }
+        if let (name, used, reset) = hit {
+            let short = "\(name) \(Int(used.rounded()))%"
+            var text = short.prefix(1).uppercased() + short.dropFirst() + " used"
+            if let reset { text += " · resets in " + DetailsRenderer.resetIn(reset) }
+            return Warning(health: .stressed, text: text, short: short)
+        }
+        if let context, context >= threshold {
+            let short = "context \(Int(context.rounded()))%"
+            return Warning(health: .tired, text: "Context \(Int(context.rounded()))% full · try /compact", short: short)
+        }
+        return nil
     }
 }
 
@@ -177,7 +211,7 @@ enum DetailsRenderer {
         NSAttributedString(string: s, attributes: [.font: f]).size().width
     }
 
-    private static func resetIn(_ epoch: Double) -> String {
+    static func resetIn(_ epoch: Double) -> String {
         let m = Int(max(0, epoch - Date().timeIntervalSince1970) / 60)
         if m >= 24 * 60 { return "\(m / 1440)d\(m % 1440 / 60)h" }
         return m >= 60 ? "\(m / 60)h\(m % 60)m" : "\(m)m"
