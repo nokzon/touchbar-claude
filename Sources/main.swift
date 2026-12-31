@@ -493,6 +493,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
     /// the bar steps aside so the Touch Bar shows the screenshot controls (Cancel, Options...).
     private var steppedAside = false
     private var lastScreenshotCheck = 0.0
+    /// macOS sometimes leaves its screenshot window open, invisible, for hours. So the bar steps aside
+    /// for this long at most, and not at all for a window that was already there when the app started.
+    private static let stepAsideFor: Double = 60
+    private var steppedAsideAt = 0.0
+    private var ignoreScreenshotWindow = AppDelegate.screenshotOnScreen()
     private static let screenshotApps: Set<String> = ["com.apple.screencaptureui", "com.apple.screencapture", "com.apple.Screenshot"]
 
     /// Checks window owners only (no window titles or contents, so no Screen Recording permission).
@@ -511,11 +516,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTouchBarDelegate, NS
         guard now - lastScreenshotCheck > 0.4 else { return }
         lastScreenshotCheck = now
         let on = Self.screenshotOnScreen()
-        if on, !steppedAside {
+        if !on { ignoreScreenshotWindow = false }
+        if on, !steppedAside, !ignoreScreenshotWindow {
             steppedAside = true
+            steppedAsideAt = now
             PrivateTouchBar.minimize(bar)
-        } else if !on, steppedAside {
+        } else if steppedAside, !on || now - steppedAsideAt > Self.stepAsideFor {
             steppedAside = false
+            ignoreScreenshotWindow = on
             if keepShowing { showBar() }
         }
     }
